@@ -12,6 +12,8 @@
 - [x] core 游戏启动迁到 `JvmHost`（日志缓冲、退出广播、kill 走句柄）
 - [x] Forge/NeoForge processor 与 OptiFine Patcher 迁到 `JvmHost`
 - [x] JNI 模块按 `cfg(android/test)` 门控；15 个导出统一 `catch_unwind`
+- [x] core LAN 发现：系统 DNS 走 `NetworkHost`，发现前获取 `MulticastLock`
+      （桌面返回 None；DNS 枚举含 Windows 注册表/ipconfig 与 Unix resolv.conf）
 
 ## 未完成
 
@@ -21,10 +23,6 @@
       `/usr/libexec/java_home`、PATH 等来源。把 OS 枚举下沉到 `JavaEnvironment`，
       或让 core 在现有扫描结果上并入 `candidate_homes()`。
       验收：Windows 注册表 / macOS `java_home` / Linux 目录三种来源结果与迁移前一致。
-- [ ] **网络能力**：`services/server/lan_discovery.rs` 仍直接读 `/etc/resolv.conf`、
-      直接 `join_multicast_v4`。改走 `NetworkHost::system_dns` 与
-      `acquire_multicast_lock`；系统 DNS 为空时保留内置公共 DNS 降级。
-      验收：Windows/Linux/macOS 的 LAN 发现与迁移前一致。
 - [ ] **未注册 pid 的 kill 回退**：`process.rs::stop_game_process` 目前回退
       `kill_tree`（taskkill/ps/kill）。确认外部 pid 场景是否还需要；不需要则删掉
       core 内的进程树实现，彻底移除桌面系统调用。
