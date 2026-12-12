@@ -36,6 +36,12 @@ impl JvmHost for DesktopJvmHost {
             command.env(key, value);
         }
         command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x08000000;
+            command.creation_flags(CREATE_NO_WINDOW);
+        }
 
         let mut child = command.spawn().map_err(|error| {
             PlatformError::Failed(format!("无法启动 JVM ({}): {error}", java.display()))
@@ -181,12 +187,84 @@ impl JvmHandle for DesktopJvmHandle {
     }
 
     fn request_stop(&self) {
+        if let Some(pid) = self.pid {
+            // 与迁移前的桌面行为一致：结束整个进程树（游戏会派生子进程）。
+            kill_tree(pid);
+            return;
+        }
         if let Ok(mut guard) = self.child.lock()
             && let Some(child) = guard.as_mut()
         {
             let _ = child.kill();
         }
     }
+}
+
+/// 结束进程树；进程不存在或命令失败时静默返回。
+fn kill_tree(pid: u32) {
+    let pid_text = pid.to_string();
+    if cfg!(windows) {
+        let _ = Command::new("taskkill")
+            .args(["/PID", pid_text.as_str(), "/T", "/F"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        return;
+    }
+
+    // Unix：先确认进程存在，再按 ps 的 ppid 关系从叶子到根 kill -9。
+    let exists = Command::new("kill")
+        .args(["-0", pid_text.as_str()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !exists {
+        return;
+    }
+    for child in descendants(pid).into_iter().rev() {
+        let _ = Command::new("kill")
+            .args(["-9", &child.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = Command::new("kill")
+        .args(["-9", pid_text.as_str()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+/// 用 `ps -eo pid=,ppid=` 收集全部后代（不含根进程）。
+fn descendants(root: u32) -> Vec<u32> {
+    let Ok(output) = Command::new("ps").args(["-eo", "pid=,ppid="]).output() else {
+        return Vec::new();
+    };
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid), Some(ppid)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid)) = (pid.parse::<u32>(), ppid.parse::<u32>()) else {
+            continue;
+        };
+        children.entry(ppid).or_default().push(pid);
+    }
+
+    let mut result = Vec::new();
+    let mut queue = vec![root];
+    while let Some(parent) = queue.pop() {
+        if let Some(kids) = children.get(&parent) {
+            for kid in kids {
+                result.push(*kid);
+                queue.push(*kid);
+            }
+        }
+    }
+    result
 }
 
 fn spawn_waiter(child: Arc<Mutex<Option<Child>>>, state: Arc<ExitState>) {
