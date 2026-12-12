@@ -28,9 +28,8 @@
 - [x] **未注册 pid 的 kill 回退**：保留。插件 shell 超时会用
       `core.launch().kill_blocking(pid)` 结束非 core 启动的进程，回退到
       taskkill / ps + kill 是必要的；不删除。
-- [ ] **`JavaProvider::get_packages` 平台枚举**：`models/java.rs` 的
-      `JavaPlatform` 只有 Windows/Linux/MacOS；Phase 3/4 增加 Android 前先确认
-      下载包选择逻辑（core→platform 的 `JrePlatform` 已就绪）。
+- [x] **`JavaProvider::get_packages` 平台枚举**：core `JavaPlatform` 已增加
+      `Android`；Adoptium/Zulu 对 Android 返回空包（无对应构建）。
 
 ### B. Android（Phase 4）
 
