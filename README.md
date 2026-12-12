@@ -7,7 +7,8 @@ Qomicex 的平台抽象层：把文件系统、JVM 启动、Java 发现、网络
 - 契约：[docs/ADR-001-platform-abstraction.md](docs/ADR-001-platform-abstraction.md)
 - 迁移进度与 TODO：[docs/TODO-platform-migration.md](docs/TODO-platform-migration.md)
 - 桌面实现：`src/desktop/`
-- Android 骨架：`src/android/`（Phase 4 接入 JNI/Kotlin）
+- Android Rust 实现 + JNI：`src/android/`（`jni_bridge.rs` 导出 `Java_com_qomicex_platform_PlatformBridge_*`）
+- Android Kotlin 绑定：`android/`（独立 Gradle library module，`PlatformBridge.kt`）
 
 ## 状态
 

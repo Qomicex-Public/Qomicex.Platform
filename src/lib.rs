@@ -13,7 +13,7 @@ use std::sync::{Arc, OnceLock};
 mod error;
 mod plan;
 
-#[cfg(target_os = "android")]
+#[cfg(any(target_os = "android", feature = "android-check"))]
 mod android;
 #[cfg(not(target_os = "android"))]
 mod desktop;

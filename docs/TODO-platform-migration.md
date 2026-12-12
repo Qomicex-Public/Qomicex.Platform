@@ -18,6 +18,8 @@
       `JavaEnvironment::candidates()` 提供；Android 禁用全盘深扫
 - [x] `select_params` / `combine_split` / `join_classpath` 改为仅测试编译，
       release 只保留 `select_params_split`
+- [x] Android 骨架：`src/android/jni_bridge.rs`（JNI 导出 + Kotlin 调用）与
+      `android/` Gradle module（`PlatformBridge` 目录/MulticastLock/libjli 占位）
 
 ## 未完成
 

@@ -305,4 +305,5 @@ trait 破坏性变更升 minor，三个模块同步升级。
 |---|---|
 | 2026-12-12 | v0.1：初版；吸收评审的 installers/Jar、Android JRE、JVM 终态、JNI panic 与日志契约 |
 | 2026-12-12 | v0.2：实施进度与剩余项移入 `docs/TODO-platform-migration.md` |
+| 2026-12-12 | v0.3：新增 Android JNI 桥与独立 Gradle module 骨架（`src/android/jni_bridge.rs`、`android/`） |
 

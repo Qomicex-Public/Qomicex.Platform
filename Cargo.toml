@@ -11,6 +11,12 @@ repository = "https://github.com/Qomicex-Public/Qomicex.Platform"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# Android JNI 绑定在 Android target 上使用；同时用于本地 `--features android-check`
+# 的编译检查（宿主为 Tauri cdylib，由宿主导入符号，不单独 loadLibrary）。
+jni = "0.21"
+
+[features]
+android-check = []
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.52"
