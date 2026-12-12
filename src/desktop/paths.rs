@@ -14,7 +14,16 @@ impl Paths for DesktopPaths {
         if let Some(dir) = non_empty_env("QOMICEX_HOME") {
             return PathBuf::from(dir);
         }
-        local_app_data().join("qomicex-launcher")
+        // 与 core 的 get_data_dir 一致：默认目录下的 `.qomicex-bootstrap`
+        // 可以重定向数据目录。
+        let default_dir = local_app_data().join("qomicex-launcher");
+        if let Ok(content) = std::fs::read_to_string(default_dir.join(".qomicex-bootstrap")) {
+            let custom = content.trim();
+            if !custom.is_empty() {
+                return PathBuf::from(custom);
+            }
+        }
+        default_dir
     }
 
     fn cache_dir(&self) -> PathBuf {
@@ -25,7 +34,7 @@ impl Paths for DesktopPaths {
         if let Some(dir) = non_empty_env("QOMICEX_TMPDIR") {
             return PathBuf::from(dir);
         }
-        std::env::temp_dir().join("qomicex")
+        std::env::temp_dir()
     }
 
     fn default_game_dir(&self) -> Option<PathBuf> {
@@ -72,7 +81,7 @@ fn minecraft_dir() -> Option<PathBuf> {
     non_empty_env("HOME").map(|home| {
         PathBuf::from(home)
             .join("Library/Application Support")
-            .join("minecraft")
+            .join(".minecraft")
     })
 }
 
@@ -99,6 +108,6 @@ mod tests {
             assert!(game.to_string_lossy().contains("minecraft"));
         }
         assert!(paths.cache_dir().starts_with(paths.data_dir()));
-        assert!(paths.temp_dir().to_string_lossy().contains("qomicex"));
+        assert!(!paths.temp_dir().as_os_str().is_empty());
     }
 }
