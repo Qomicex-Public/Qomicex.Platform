@@ -51,10 +51,32 @@ pub trait JvmHandle: Send + Sync {
     fn request_stop(&self);
 }
 
+/// Java 候选运行时候选（含来源，供 core 映射 `DiscoveredBy`）。
+pub struct JavaCandidate {
+    pub java_path: PathBuf,
+    pub source: JavaCandidateSource,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JavaCandidateSource {
+    /// 环境变量（JAVA_HOME / JDK_HOME / JRE_HOME）。
+    Env(String),
+    /// Windows 注册表键路径。
+    Registry(String),
+    /// 高优先级基目录。
+    HighPriority(String),
+    /// macOS `/usr/libexec/java_home -V`。
+    JavaHome,
+    /// PATH 中的 java 可执行文件。
+    Path,
+    /// 打包/下载的自带 JRE（Android）。
+    Bundled,
+}
+
 /// Java 运行时候选与目标平台。
 pub trait JavaEnvironment: Send + Sync {
-    /// Android 返回打包/下载 JRE 的根目录，不得返回空。
-    fn candidate_homes(&self) -> Vec<PathBuf>;
+    /// 已解析到 `bin/java` 的候选；调用方负责校验与去重。
+    fn candidates(&self) -> Vec<JavaCandidate>;
     fn jre_platform(&self) -> Option<JrePlatform>;
 }
 
@@ -180,7 +202,7 @@ mod tests {
 
     struct FakeJava;
     impl JavaEnvironment for FakeJava {
-        fn candidate_homes(&self) -> Vec<PathBuf> {
+        fn candidates(&self) -> Vec<JavaCandidate> {
             Vec::new()
         }
         fn jre_platform(&self) -> Option<JrePlatform> {

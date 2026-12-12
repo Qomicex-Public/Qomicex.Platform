@@ -128,9 +128,23 @@ pub struct ProcessExit {
     pub success: bool,
 }
 
+pub struct JavaCandidate {
+    pub java_path: PathBuf,
+    pub source: JavaCandidateSource,
+}
+
+pub enum JavaCandidateSource {
+    Env(String),
+    Registry(String),
+    HighPriority(String),
+    JavaHome,
+    Path,
+    Bundled,
+}
+
 pub trait JavaEnvironment: Send + Sync {
-    /// Android 返回打包/下载 JRE 的根目录（如 data_dir()/jre），不得返回空。
-    fn candidate_homes(&self) -> Vec<PathBuf>;
+    /// 已解析到 `bin/java` 的候选；core 负责校验与 `DiscoveredBy` 映射。
+    fn candidates(&self) -> Vec<JavaCandidate>;
     fn jre_platform(&self) -> Option<JrePlatform>;
 }
 
@@ -250,7 +264,7 @@ object PlatformBridge {
 | `core/services/launch/process.rs:651` 游戏日志 | `log_sink` |
 | `core/services/launch/process.rs:707,733`、`util/platform.rs:106` | `Paths` |
 | `provider_forge.rs:868`、`provider.rs:1272`、`jarmod.rs:308`、`file_helper.rs:250` | `Paths::temp_dir` |
-| `core/services/java/scanner.rs` 注册表/路径/PATH/java_home | `JavaEnvironment::candidate_homes` |
+| `core/services/java/scanner.rs` 注册表/路径/PATH/java_home | `JavaEnvironment::candidates` |
 | `core/models/java.rs:54` 平台枚举 | `JrePlatform` |
 | `core/services/server/lan_discovery.rs:225,359,437` | `NetworkHost` |
 | `core/services/java/scanner.rs:1110` java `-version` 探测 | 删除，改读 JRE `release` 文件 |

@@ -92,13 +92,16 @@ impl JvmHost for AndroidJvmHost {
 struct AndroidJavaEnvironment;
 
 impl JavaEnvironment for AndroidJavaEnvironment {
-    fn candidate_homes(&self) -> Vec<PathBuf> {
-        // 契约要求返回打包/下载 JRE 的根目录；Phase 4 由 Kotlin 提供。
-        let jre = AndroidPaths.data_dir().join("jre");
-        if jre.as_os_str().is_empty() {
+    fn candidates(&self) -> Vec<crate::JavaCandidate> {
+        // Phase 4 由 Kotlin 提供 JRE 根；未初始化时 data_dir 为空，core 会校验后丢弃。
+        let java = AndroidPaths.data_dir().join("jre").join("bin").join("java");
+        if java.as_os_str().is_empty() {
             Vec::new()
         } else {
-            vec![jre]
+            vec![crate::JavaCandidate {
+                java_path: java,
+                source: crate::JavaCandidateSource::Bundled,
+            }]
         }
     }
 
