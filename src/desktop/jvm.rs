@@ -126,9 +126,25 @@ where
     R: Read + Send + 'static,
 {
     thread::spawn(move || {
-        let lines = BufReader::new(reader).lines();
-        for line in lines.map_while(Result::ok) {
-            sink(LogLine { stream, text: line });
+        let mut inner = BufReader::new(reader);
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            buf.clear();
+            // 按字节读到换行后再 lossy 解码：mod 日志可能混入系统代码页字节，
+            // 严格 UTF-8 读取会整行丢弃。
+            match inner.read_until(b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    let text = String::from_utf8_lossy(&buf);
+                    let trimmed = text.trim_end_matches(['\r', '\n']);
+                    if !trimmed.is_empty() {
+                        sink(LogLine {
+                            stream,
+                            text: trimmed.to_string(),
+                        });
+                    }
+                }
+            }
         }
     });
 }
@@ -274,5 +290,26 @@ mod tests {
     #[test]
     fn empty_java_home_falls_back_to_path() {
         assert_eq!(java_binary(Path::new("")), PathBuf::from("java"));
+    }
+
+    #[test]
+    fn log_reader_keeps_lines_with_invalid_utf8() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sink = Arc::new(move |line: LogLine| {
+            let _ = tx.send(line.text);
+        });
+        let mut data = Vec::new();
+        data.extend_from_slice(b"line1\n");
+        // GBK 字节，模拟 [JEI] 中文 jar 名
+        data.extend_from_slice(b"[JEI]\xCE\xD2\xB5\xC4\n");
+        data.extend_from_slice(b"line3\n");
+        spawn_reader(std::io::Cursor::new(data), LogStream::Stdout, sink);
+
+        let mut lines = Vec::new();
+        for _ in 0..3 {
+            lines.push(rx.recv_timeout(Duration::from_secs(2)).expect("log line"));
+        }
+        assert_eq!(lines.len(), 3);
+        assert!(lines[1].contains("JEI"));
     }
 }
