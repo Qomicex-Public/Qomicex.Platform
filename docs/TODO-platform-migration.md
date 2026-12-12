@@ -14,15 +14,13 @@
 - [x] JNI 模块按 `cfg(android/test)` 门控；15 个导出统一 `catch_unwind`
 - [x] core LAN 发现：系统 DNS 走 `NetworkHost`，发现前获取 `MulticastLock`
       （桌面返回 None；DNS 枚举含 Windows 注册表/ipconfig 与 Unix resolv.conf）
+- [x] core Java 候选：环境变量/注册表/高优先级目录/macOS `java_home`/PATH 由
+      `JavaEnvironment::candidates()` 提供；Android 禁用全盘深扫
 
 ## 未完成
 
 ### A. core 迁移
 
-- [ ] **Java 候选目录**：`services/java/scanner.rs` 仍自带注册表、`/usr/lib/jvm`、
-      `/usr/libexec/java_home`、PATH 等来源。把 OS 枚举下沉到 `JavaEnvironment`，
-      或让 core 在现有扫描结果上并入 `candidate_homes()`。
-      验收：Windows 注册表 / macOS `java_home` / Linux 目录三种来源结果与迁移前一致。
 - [ ] **未注册 pid 的 kill 回退**：`process.rs::stop_game_process` 目前回退
       `kill_tree`（taskkill/ps/kill）。确认外部 pid 场景是否还需要；不需要则删掉
       core 内的进程树实现，彻底移除桌面系统调用。
