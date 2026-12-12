@@ -16,16 +16,16 @@
       （桌面返回 None；DNS 枚举含 Windows 注册表/ipconfig 与 Unix resolv.conf）
 - [x] core Java 候选：环境变量/注册表/高优先级目录/macOS `java_home`/PATH 由
       `JavaEnvironment::candidates()` 提供；Android 禁用全盘深扫
+- [x] `select_params` / `combine_split` / `join_classpath` 改为仅测试编译，
+      release 只保留 `select_params_split`
 
 ## 未完成
 
 ### A. core 迁移
 
-- [ ] **未注册 pid 的 kill 回退**：`process.rs::stop_game_process` 目前回退
-      `kill_tree`（taskkill/ps/kill）。确认外部 pid 场景是否还需要；不需要则删掉
-      core 内的进程树实现，彻底移除桌面系统调用。
-- [ ] **`select_params` 仅测试用**：生产路径已走 `select_params_split`；确认无外部调用后
-      删除或标注 `#[cfg(test)]`。
+- [x] **未注册 pid 的 kill 回退**：保留。插件 shell 超时会用
+      `core.launch().kill_blocking(pid)` 结束非 core 启动的进程，回退到
+      taskkill / ps + kill 是必要的；不删除。
 - [ ] **`JavaProvider::get_packages` 平台枚举**：`models/java.rs` 的
       `JavaPlatform` 只有 Windows/Linux/MacOS；Phase 3/4 增加 Android 前先确认
       下载包选择逻辑（core→platform 的 `JrePlatform` 已就绪）。
