@@ -1,0 +1,13 @@
+[package]
+name = "qomicex-platform"
+version = "0.1.0"
+edition = "2024"
+description = "Platform abstraction layer shared by Qomicex core, connector and downloader"
+authors = ["Qomicex Team"]
+license = "GPL-3.0-or-later"
+repository = "https://github.com/Qomicex-Public/Qomicex.Platform"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
