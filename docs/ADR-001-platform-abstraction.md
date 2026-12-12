@@ -173,11 +173,23 @@ pub struct NetworkCapabilities {
     pub raw_socket: bool,
 }
 
+/// 原生文件/目录选择。
+pub trait DialogHost: Send + Sync {
+    /// 取消返回 Ok(None)；平台不支持返回 Unsupported，不用空结果冒充取消。
+    /// parent 是 raw-window-handle 的父窗口（桌面用于模态），Android 忽略。
+    fn pick(
+        &self,
+        options: &DialogOptions,
+        parent: Option<&dyn DialogParent>,
+    ) -> Result<Option<PathBuf>, PlatformError>;
+}
+
 pub struct Platform {
     pub paths: Arc<dyn Paths>,
     pub jvm: Arc<dyn JvmHost>,
     pub java: Arc<dyn JavaEnvironment>,
     pub network: Arc<dyn NetworkHost>,
+    pub dialogs: Arc<dyn DialogHost>,
 }
 
 impl Platform {

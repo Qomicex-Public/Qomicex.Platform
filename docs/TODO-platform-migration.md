@@ -33,9 +33,13 @@
 
 ### B. Android（Phase 4）
 
-- [ ] `PlatformBridge.init(context)` 与 `Platform::current()` 初始化时序；
-      未初始化必须返回 `NotInitialized`，不得回退桌面目录。
-- [ ] Android `Paths`：用 Kotlin `filesDir` / `cacheDir` 替换 `mark_initialized` 的占位。
+- [x] `PlatformBridge.init(context)` 与 `Platform::current()` 初始化时序；
+      init 失败（VM/类引用/目录任一失败）不 mark，`Platform::current()` 返回 `NotInitialized`，
+      并落 `log::error`，不把用户目录留空。
+- [x] Android `Paths`：Kotlin `filesDir` / `cacheDir` 通过 JNI 注入；未初始化时返回空路径并记错误日志。
+- [x] Android 原生选择器（`DialogHost`）：Kotlin `ACTION_OPEN_DOCUMENT_TREE` / `ACTION_OPEN_DOCUMENT`
+      经 JNI 回传绝对路径（仅本机存储；其它 provider 明确报错）。共享存储 raw path 在 API 30+
+      受 scoped storage 限制，应用私有目录不受影响。
 - [ ] Android `JvmHost`：`dlopen libjli.so` → `JLI_Launch`，独立线程；fd 1/2 重定向后
       按行回调 `log_sink`；`request_stop` 走 JNI 协作退出。
 - [ ] Android `JavaEnvironment`：返回打包/下载 JRE 根（`data_dir()/jre`），

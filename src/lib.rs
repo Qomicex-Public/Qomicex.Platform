@@ -92,6 +92,45 @@ pub trait NetworkHost: Send + Sync {
 /// 多播锁持有凭证，析构时释放。
 pub trait MulticastGuard: Send + Sync {}
 
+/// 文件/目录选择选项。与前端 `pick_dialog` 的参数一一对应。
+#[derive(Debug, Clone, Default)]
+pub struct DialogOptions {
+    pub title: Option<String>,
+    pub directory: bool,
+    pub default_path: Option<PathBuf>,
+    pub filters: Vec<FileFilter>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileFilter {
+    pub name: String,
+    pub extensions: Vec<String>,
+}
+
+/// 原生对话框的父窗口。Tauri 的 `Window`/`WebviewWindow` 已实现两个 raw handle trait，
+/// 可强转成 `&dyn DialogParent`；平台层不依赖 tauri 类型。
+pub trait DialogParent:
+    raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle
+{
+}
+
+impl<T: raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle + ?Sized>
+    DialogParent for T
+{
+}
+
+/// 原生文件/目录选择。取消返回 `Ok(None)`；平台无法提供时返回 `Unsupported`，
+/// 不要用空结果冒充“用户取消”。
+pub trait DialogHost: Send + Sync {
+    fn pick(
+        &self,
+        options: &DialogOptions,
+        parent: Option<&dyn DialogParent>,
+    ) -> Result<Option<PathBuf>, PlatformError>;
+}
+
+pub use raw_window_handle;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JrePlatform {
     pub os: JreOs,
@@ -127,6 +166,7 @@ pub struct Platform {
     pub jvm: Arc<dyn JvmHost>,
     pub java: Arc<dyn JavaEnvironment>,
     pub network: Arc<dyn NetworkHost>,
+    pub dialogs: Arc<dyn DialogHost>,
 }
 
 static CURRENT: OnceLock<Platform> = OnceLock::new();
@@ -226,12 +266,24 @@ mod tests {
         }
     }
 
+    struct FakeDialogs;
+    impl DialogHost for FakeDialogs {
+        fn pick(
+            &self,
+            _options: &DialogOptions,
+            _parent: Option<&dyn crate::DialogParent>,
+        ) -> Result<Option<PathBuf>, PlatformError> {
+            Ok(None)
+        }
+    }
+
     fn fake_platform() -> &'static Platform {
         Box::leak(Box::new(Platform {
             paths: Arc::new(FakePaths),
             jvm: Arc::new(FakeJvm),
             java: Arc::new(FakeJava),
             network: Arc::new(FakeNetwork),
+            dialogs: Arc::new(FakeDialogs),
         }))
     }
 

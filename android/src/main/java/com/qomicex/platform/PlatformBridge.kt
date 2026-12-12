@@ -3,26 +3,61 @@
 
 package com.qomicex.platform
 
+import android.app.Activity
+import android.app.Application
 import android.content.Context
+import android.content.Intent
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.DocumentsContract
+import android.webkit.MimeTypeMap
+import org.json.JSONObject
+import java.io.File
+import java.lang.ref.WeakReference
 
 /**
  * Rust `qomicex-platform` 的 Kotlin 绑定。
  *
- * - 只做平台绑定（Context 目录、DNS、MulticastLock、JVM 引导），不感知业务。
- * - 类名/包名是 JNI 符号契约：`Java_com_qomicex_platform_PlatformBridge_*`，重命名视为 breaking change。
- * - 不调用 `System.loadLibrary`：宿主（Tauri cdylib）负责加载包含本 crate 的 native 库。
+ * - 只做平台绑定：Context 目录、DNS、MulticastLock、JVM 引导、原生选择器，不含业务规则。
+ * - 与 Rust 的 JNI 契约（`Java_com_qomicex_platform_PlatformBridge_*`）是 breaking change 边界。
+ * - 不调用 `System.loadLibrary`：符号由宿主（Tauri cdylib）提供。
  */
 object PlatformBridge {
     private lateinit var appContext: Context
     private var multicastLock: WifiManager.MulticastLock? = null
     private var multicastCount = 0
 
+    private var activityRef: WeakReference<Activity>? = null
+    private val pendingPickers = HashMap<Int, Long>()
+    private var nextRequestCode = 0x5100
+    private val mainHandler = Handler(Looper.getMainLooper())
+
     /** 必须在 `Application.onCreate` 中、Rust/Tauri 初始化之前调用。 */
     @JvmStatic
     fun init(context: Context) {
         appContext = context.applicationContext
+        (appContext as? Application)?.registerActivityLifecycleCallbacks(
+            object : Application.ActivityLifecycleCallbacks {
+                override fun onActivityResumed(activity: Activity) {
+                    activityRef = WeakReference(activity)
+                }
+
+                override fun onActivityDestroyed(activity: Activity) {
+                    if (activityRef?.get() === activity) activityRef = null
+                }
+
+                override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {}
+                override fun onActivityStarted(activity: Activity) {}
+                override fun onActivityPaused(activity: Activity) {}
+                override fun onActivityStopped(activity: Activity) {}
+                override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {}
+            },
+        )
         nativeInitialize(
             appContext.filesDir.path,
             appContext.cacheDir.path,
@@ -44,14 +79,15 @@ object PlatformBridge {
     fun jrePlatform(): String = "android-" + primaryAbi()
 
     /**
-     * 系统 DNS：契约要求返回 JSON 字符串数组；失败返回 `"[]"`。
+     * 系统 DNS。约定返回 JSON 字符串数组。
      *
-     * TODO(Phase 4): 从 `ConnectivityManager.activeNetwork` + `LinkProperties.dnsServers` 读取。
+     * TODO(Phase 4): 用 `ConnectivityManager.activeNetwork` + `LinkProperties.dnsServers` 读取；
+     * 当前返回空数组并由 Rust 侧记 warning，不伪装成“没有 DNS 需求”。
      */
     @JvmStatic
     fun systemDns(): String = "[]"
 
-    /** 引用计数；无 WiFi 或获取失败返回 0。 */
+    /** 启用基址锁；WiFi 不可用或失败返回 0。 */
     @JvmStatic
     fun acquireMulticastLock(): Long {
         synchronized(this) {
@@ -68,7 +104,7 @@ object PlatformBridge {
         }
     }
 
-    /** 计数为 0 时幂等返回 0。 */
+    /** 计数为 0 时释放。 */
     @JvmStatic
     fun releaseMulticastLock(): Long {
         synchronized(this) {
@@ -84,10 +120,139 @@ object PlatformBridge {
     }
 
     /**
-     * 进程内 JVM 启动；Phase 4 接入 libjli 前抛异常，Rust 侧映射为 `PlatformError::Failed`。
+     * 原生文件/目录选择。`requestId` 由 Rust 分配，结果经 `nativeOnDialogResult` 回传。
      *
-     * 契约：handle 必须在 `nativeOnJvmExit` 之前返回；若 JVM 在返回前退出，
-     * 先缓存，handle 创建后补发一次。
+     * 目录用 SAF 树选择器（`ACTION_OPEN_DOCUMENT_TREE`），文件用 `ACTION_OPEN_DOCUMENT`；
+     * 两者都要求本机存储，解析成后端可用的绝对路径。
+     */
+    @JvmStatic
+    fun pick(requestId: Long, optionsJson: String) {
+        mainHandler.post {
+            val activity = activityRef?.get()
+            if (activity == null) {
+                nativeOnDialogResult(requestId, errorJson("没有可用的 Activity"))
+                return@post
+            }
+            val options = try {
+                JSONObject(optionsJson)
+            } catch (error: Exception) {
+                nativeOnDialogResult(requestId, errorJson("参数解析失败：${error.message}"))
+                return@post
+            }
+            val directory = options.optBoolean("directory", false)
+            val intent = if (directory) {
+                Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                    addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                    )
+                }
+            } else {
+                Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    val mimeTypes = collectMimeTypes(options)
+                    if (mimeTypes.isNotEmpty()) {
+                        putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
+                    }
+                }
+            }
+            options.optString("title").takeIf { it.isNotEmpty() }?.let {
+                intent.putExtra(Intent.EXTRA_TITLE, it)
+            }
+
+            val requestCode = nextRequestCode++
+            if (nextRequestCode > 0x51FF) nextRequestCode = 0x5100
+            pendingPickers[requestCode] = requestId
+            try {
+                activity.startActivityForResult(intent, requestCode)
+            } catch (error: Exception) {
+                pendingPickers.remove(requestCode)
+                nativeOnDialogResult(requestId, errorJson("无法打开选择器：${error.message}"))
+            }
+        }
+    }
+
+    /**
+     * 由 `MainActivity.onActivityResult` 转发。返回 true 表示该结果属于平台选择器。
+     */
+    @JvmStatic
+    fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean {
+        val requestId = pendingPickers.remove(requestCode) ?: return false
+        if (resultCode != Activity.RESULT_OK) {
+            nativeOnDialogResult(requestId, "{}")
+            return true
+        }
+        val uri = data?.data
+        if (uri == null) {
+            nativeOnDialogResult(requestId, errorJson("选择器没有返回位置"))
+            return true
+        }
+        val path = resolvePath(uri)
+        if (path == null) {
+            nativeOnDialogResult(requestId, errorJson("无法把所选位置解析为文件路径（仅支持本机存储）"))
+            return true
+        }
+        try {
+            appContext.contentResolver.takePersistableUriPermission(
+                uri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION,
+            )
+        } catch (_: Exception) {
+            // 非 document provider 或未授权持久访问时不阻断本次选择。
+        }
+        nativeOnDialogResult(requestId, JSONObject().put("path", path).toString())
+        return true
+    }
+
+    /** 把 SAF 文档/树 URI 还原成本机绝对路径；其它 provider 返回 null。 */
+    private fun resolvePath(uri: Uri): String? {
+        val documentId = try {
+            if (DocumentsContract.isTreeUri(uri)) {
+                DocumentsContract.getTreeDocumentId(uri)
+            } else {
+                DocumentsContract.getDocumentId(uri)
+            }
+        } catch (_: Exception) {
+            return null
+        }
+        val parts = documentId.split(":", limit = 2)
+        if (parts.size != 2) return null
+        val file = when (parts[0]) {
+            "primary", "home" -> File(Environment.getExternalStorageDirectory(), parts[1])
+            else -> File("/storage/${parts[0]}", parts[1])
+        }
+        return if (file.exists()) file.absolutePath else null
+    }
+
+    private fun collectMimeTypes(options: JSONObject): Array<String> {
+        val filters = options.optJSONArray("filters") ?: return emptyArray()
+        val mimeTypes = linkedSetOf<String>()
+        for (index in 0 until filters.length()) {
+            val extensions = filters.optJSONObject(index)?.optJSONArray("extensions") ?: continue
+            for (extIndex in 0 until extensions.length()) {
+                val extension = extensions.optString(extIndex).lowercase()
+                if (extension.isEmpty()) continue
+                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
+                mimeTypes.add(mime ?: "application/octet-stream")
+            }
+        }
+        return mimeTypes.toTypedArray()
+    }
+
+    private fun errorJson(message: String): String = JSONObject().put("error", message).toString()
+
+    private fun primaryAbi(): String = when (Build.SUPPORTED_ABIS.firstOrNull()) {
+        "arm64-v8a" -> "arm64"
+        "armeabi-v7a", "armeabi" -> "arm32"
+        "x86_64" -> "x64"
+        else -> "arm64"
+    }
+
+    /**
+     * 启动 JVM。libjli 引导属 Phase 4；`JvmHost::supported()` 当前返回 false，
+     * 正常不会走到这里。保留显式异常，避免被误当成成功。
      */
     @JvmStatic
     fun startJvm(planJson: String): Long {
@@ -96,19 +261,12 @@ object PlatformBridge {
 
     @JvmStatic
     fun stopJvm(handle: Long) {
-        // Phase 4：通过 JNI 请求进程内 JVM 退出。
+        // Phase 4：通过 JNI 请求 JVM 退出。
     }
 
-    /** 仅供诊断；Rust 不以轮询作为终态来源。 */
+    /** 运行状态（Rust 侧按需轮询，当前为静态占位）。 */
     @JvmStatic
     fun pollJvm(handle: Long): String = "{}"
-
-    private fun primaryAbi(): String = when (Build.SUPPORTED_ABIS.firstOrNull()) {
-        "arm64-v8a" -> "arm64"
-        "armeabi-v7a", "armeabi" -> "arm32"
-        "x86_64" -> "x64"
-        else -> "arm64"
-    }
 
     @JvmStatic
     private external fun nativeInitialize(data: String, cache: String, temp: String)
@@ -118,4 +276,7 @@ object PlatformBridge {
 
     @JvmStatic
     private external fun nativeOnJvmExit(handle: Long, code: Int)
+
+    @JvmStatic
+    private external fun nativeOnDialogResult(requestId: Long, resultJson: String)
 }
