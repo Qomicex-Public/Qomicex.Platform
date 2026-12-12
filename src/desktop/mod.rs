@@ -3,6 +3,7 @@
 
 //! 桌面实现：Windows / macOS / Linux / FreeBSD。
 
+mod dialogs;
 mod java;
 mod jvm;
 mod network;
@@ -18,5 +19,6 @@ pub fn build() -> Platform {
         jvm: Arc::new(jvm::DesktopJvmHost),
         java: Arc::new(java::DesktopJavaEnvironment),
         network: Arc::new(network::DesktopNetworkHost),
+        dialogs: Arc::new(dialogs::DesktopDialogHost),
     }
 }

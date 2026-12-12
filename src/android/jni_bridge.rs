@@ -8,6 +8,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use jni::objects::{JClass, JString, JValue};
@@ -206,24 +207,45 @@ pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeInitialize
     cache: JString,
     temp: JString,
 ) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if let Ok(vm) = env.get_java_vm() {
-            let _ = VM.set(vm);
-        }
-        if let Ok(class) = env.find_class(BRIDGE_CLASS)
-            && let Ok(global) = env.new_global_ref(class)
-        {
+    let outcome =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(), String> {
+            let vm = env
+                .get_java_vm()
+                .map_err(|error| format!("get JavaVM: {error}"))?;
+            if VM.set(vm).is_err() && VM.get().is_none() {
+                return Err("JavaVM 已被其它实现占用".to_string());
+            }
+            let class = env
+                .find_class(BRIDGE_CLASS)
+                .map_err(|error| format!("find {BRIDGE_CLASS}: {error}"))?;
+            let global = env
+                .new_global_ref(class)
+                .map_err(|error| format!("global ref {BRIDGE_CLASS}: {error}"))?;
             let _ = CLASS.set(global);
-        }
-        let data = env.get_string(&data).map(String::from).unwrap_or_default();
-        let cache = env.get_string(&cache).map(String::from).unwrap_or_default();
-        let temp = env.get_string(&temp).map(String::from).unwrap_or_default();
-        super::mark_initialized(
-            PathBuf::from(data),
-            PathBuf::from(cache),
-            PathBuf::from(temp),
-        );
-    }));
+
+            let read = |env: &mut JNIEnv, value: &JString, name: &str| -> Result<String, String> {
+                env.get_string(value)
+                    .map(String::from)
+                    .map_err(|error| format!("read {name}: {error}"))
+            };
+            let data = read(&mut env, &data, "dataDir")?;
+            let cache = read(&mut env, &cache, "cacheDir")?;
+            let temp = read(&mut env, &temp, "tempDir")?;
+            if data.trim().is_empty() || cache.trim().is_empty() || temp.trim().is_empty() {
+                return Err("Kotlin 传入的平台目录为空".to_string());
+            }
+            super::mark_initialized(
+                PathBuf::from(data),
+                PathBuf::from(cache),
+                PathBuf::from(temp),
+            );
+            Ok(())
+        }));
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::error!("[platform] nativeInitialize failed: {error}"),
+        Err(_) => log::error!("[platform] nativeInitialize panicked"),
+    }
 }
 
 /// Kotlin 日志回调：`linesJson` 为字符串数组，`stream` 0=stdout / 1=stderr。
@@ -253,7 +275,8 @@ pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeOnJvmLog(
                 sink(LogLine { stream, text });
             }
         }
-    }));
+    }))
+    .unwrap_or_else(|_| log::error!("[platform] nativeOnJvmLog panicked"));
 }
 
 /// Kotlin 终态回调：只应触发一次；handle 从注册表移除，等待方仍持有 Arc。
@@ -277,5 +300,111 @@ pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeOnJvmExit(
             *state.exit.lock().unwrap_or_else(|p| p.into_inner()) = Some(exit);
             state.ready.notify_all();
         }
-    }));
+    }))
+    .unwrap_or_else(|_| log::error!("[platform] nativeOnJvmExit panicked"));
+}
+
+// ── 文件/目录选择 ─────────────────────────────────────
+
+type PendingDialog = std::sync::mpsc::Sender<Result<Option<String>, String>>;
+
+static DIALOGS: Mutex<Option<HashMap<i64, PendingDialog>>> = Mutex::new(None);
+static NEXT_DIALOG_ID: AtomicI64 = AtomicI64::new(1);
+
+/// 阻塞等待 Kotlin 侧的原生选择器结果。取消返回 `Ok(None)`，失败返回带原因的错误。
+pub fn pick_dialog(options_json: &str) -> Result<Option<PathBuf>, PlatformError> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let request = NEXT_DIALOG_ID.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut registry = DIALOGS
+            .lock()
+            .map_err(|_| PlatformError::Failed("dialog registry poisoned".to_string()))?;
+        registry
+            .get_or_insert_with(HashMap::new)
+            .insert(request, sender);
+    }
+
+    let dispatched = with_env(|env| {
+        let class = bridge_class(env)?;
+        let payload = env
+            .new_string(options_json)
+            .map_err(|error| map_jni_error("dialog options", error))?;
+        env.call_static_method(
+            class,
+            "pick",
+            "(JLjava/lang/String;)V",
+            &[JValue::Long(request), JValue::Object(&payload)],
+        )
+        .map_err(|error| map_jni_error("bridge pick", error))?;
+        Ok(())
+    });
+    if let Err(error) = dispatched {
+        take_pending(request);
+        return Err(error);
+    }
+
+    match receiver.recv_timeout(std::time::Duration::from_secs(600)) {
+        Ok(Ok(Some(path))) if !path.trim().is_empty() => Ok(Some(PathBuf::from(path))),
+        Ok(Ok(_)) => Ok(None),
+        Ok(Err(message)) => Err(PlatformError::Failed(message)),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            take_pending(request);
+            Err(PlatformError::Timeout)
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err(PlatformError::Failed("dialog result channel closed".into()))
+        }
+    }
+}
+
+fn take_pending(request: i64) -> Option<PendingDialog> {
+    DIALOGS.lock().ok().and_then(|mut registry| {
+        registry
+            .as_mut()
+            .and_then(|pending| pending.remove(&request))
+    })
+}
+
+/// Kotlin 选择器回调：`{"path": "..."}` 成功、`{"error": "..."}` 失败、`{}` 取消。
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeOnDialogResult(
+    mut env: JNIEnv,
+    _class: JClass,
+    request: jlong,
+    result: JString,
+) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        #[derive(serde::Deserialize)]
+        struct DialogResult {
+            path: Option<String>,
+            error: Option<String>,
+        }
+
+        let payload = match env.get_string(&result) {
+            Ok(value) => String::from(value),
+            Err(error) => {
+                log::error!("[platform] dialog result decode failed: {error}");
+                String::new()
+            }
+        };
+        let parsed: DialogResult = match serde_json::from_str(&payload) {
+            Ok(value) => value,
+            Err(error) => {
+                log::error!("[platform] dialog result json invalid: {error}");
+                DialogResult {
+                    path: None,
+                    error: Some("invalid dialog result".to_string()),
+                }
+            }
+        };
+        let outcome = match (parsed.path, parsed.error) {
+            (Some(path), _) => Ok(Some(path)),
+            (None, Some(error)) => Err(error),
+            (None, None) => Ok(None),
+        };
+        if let Some(sender) = take_pending(request) {
+            let _ = sender.send(outcome);
+        }
+    }))
+    .unwrap_or_else(|_| log::error!("[platform] nativeOnDialogResult panicked"));
 }

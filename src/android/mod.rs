@@ -17,9 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::{
-    JavaCandidate, JavaCandidateSource, JavaEnvironment, JreArch, JreOs, JrePlatform, JvmHandle,
-    JvmHost, JvmLaunchPlan, LogLine, MulticastGuard, NetworkCapabilities, NetworkHost, Paths,
-    Platform, PlatformError,
+    DialogHost, DialogOptions, JavaCandidate, JavaCandidateSource, JavaEnvironment, JreArch, JreOs,
+    JrePlatform, JvmHandle, JvmHost, JvmLaunchPlan, LogLine, MulticastGuard, NetworkCapabilities,
+    NetworkHost, Paths, Platform, PlatformError,
 };
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -47,6 +47,7 @@ pub fn build() -> Platform {
         jvm: Arc::new(AndroidJvmHost),
         java: Arc::new(AndroidJavaEnvironment),
         network: Arc::new(AndroidNetworkHost),
+        dialogs: Arc::new(AndroidDialogHost),
     }
 }
 
@@ -54,20 +55,31 @@ struct AndroidPaths;
 
 impl Paths for AndroidPaths {
     fn data_dir(&self) -> PathBuf {
-        dirs().map(|dirs| dirs.data.clone()).unwrap_or_default()
+        directory(|dirs| &dirs.data, "data_dir")
     }
 
     fn cache_dir(&self) -> PathBuf {
-        dirs().map(|dirs| dirs.cache.clone()).unwrap_or_default()
+        directory(|dirs| &dirs.cache, "cache_dir")
     }
 
     fn temp_dir(&self) -> PathBuf {
-        dirs().map(|dirs| dirs.temp.clone()).unwrap_or_default()
+        directory(|dirs| &dirs.temp, "temp_dir")
     }
 
     fn default_game_dir(&self) -> Option<PathBuf> {
         // Android 游戏目录由用户/安装器在 data_dir 下决定。
         None
+    }
+}
+
+/// 未初始化时返回空路径并落日志：不 panic（路径接口无 Result），但绝不静默。
+fn directory(select: impl Fn(&Directories) -> &PathBuf, name: &str) -> PathBuf {
+    match dirs() {
+        Some(dirs) => select(dirs).clone(),
+        None => {
+            log::error!("[platform] android {name} requested before PlatformBridge.init");
+            PathBuf::new()
+        }
     }
 }
 
@@ -79,20 +91,19 @@ struct AndroidJvmHost;
 
 impl JvmHost for AndroidJvmHost {
     fn supported(&self) -> bool {
-        // Kotlin 侧在 Phase 4 接入 libjli；当前调用会抛 UnsupportedOperationException，
-        // 由 `launch` 映射为 Failed。
-        true
+        // Kotlin 侧 libjli 引导尚未实现（`startJvm` 会抛 UnsupportedOperationException）。
+        // 这里必须返回 false，调用方据此提示“当前平台不支持启动 JVM”，而不是等到启动时炸。
+        false
     }
 
     fn launch(
         &self,
-        plan: JvmLaunchPlan,
-        log_sink: Arc<dyn Fn(LogLine) + Send + Sync>,
+        _plan: JvmLaunchPlan,
+        _log_sink: Arc<dyn Fn(LogLine) + Send + Sync>,
     ) -> Result<Box<dyn JvmHandle>, PlatformError> {
-        let payload = serde_json::to_string(&plan)
-            .map_err(|error| PlatformError::Failed(format!("launch plan: {error}")))?;
-        let (handle, state) = jni_bridge::launch(&payload, log_sink)?;
-        Ok(Box::new(AndroidJvmHandle { handle, state }))
+        Err(PlatformError::Unsupported(
+            "android JVM launch (libjli) is not implemented",
+        ))
     }
 }
 
@@ -158,7 +169,13 @@ impl NetworkHost for AndroidNetworkHost {
     }
 
     fn system_dns(&self) -> Vec<std::net::IpAddr> {
-        jni_bridge::system_dns().unwrap_or_default()
+        match jni_bridge::system_dns() {
+            Ok(values) => values,
+            Err(error) => {
+                log::warn!("[platform] android system_dns unavailable: {error}");
+                Vec::new()
+            }
+        }
     }
 
     fn capabilities(&self) -> NetworkCapabilities {
@@ -167,5 +184,36 @@ impl NetworkHost for AndroidNetworkHost {
             tun: false,
             raw_socket: false,
         }
+    }
+}
+
+struct AndroidDialogHost;
+
+impl DialogHost for AndroidDialogHost {
+    fn pick(
+        &self,
+        options: &DialogOptions,
+        _parent: Option<&dyn crate::DialogParent>,
+    ) -> Result<Option<PathBuf>, PlatformError> {
+        // Android 选择器由 Activity 承载，没有“父窗口”概念。
+        let filters: Vec<serde_json::Value> = options
+            .filters
+            .iter()
+            .map(|filter| {
+                serde_json::json!({
+                    "name": filter.name,
+                    "extensions": filter.extensions,
+                })
+            })
+            .collect();
+        let payload = serde_json::json!({
+            "title": options.title,
+            "directory": options.directory,
+            "defaultPath": options.default_path,
+            "filters": filters,
+        });
+        let json = serde_json::to_string(&payload)
+            .map_err(|error| PlatformError::Failed(format!("dialog options: {error}")))?;
+        jni_bridge::pick_dialog(&json)
     }
 }
