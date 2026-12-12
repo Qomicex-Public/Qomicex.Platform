@@ -23,6 +23,8 @@
 ## 非目标
 
 - 不含版本解析、认证、资源站、安装编排、JVM 参数组装等业务逻辑
+- **安装器/整合包的下载、清单解析、processor 编排与文件落盘仍在 core**；
+  平台只按 `JvmLaunchPlan` 执行 JVM（桌面子进程 / Android 进程内）
 - 不在本 ADR 内实现 Android JVM（Phase 4）
 - 不处理 TUN/VpnService（v0 Android `tun = false`）
 
