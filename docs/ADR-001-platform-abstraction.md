@@ -284,3 +284,11 @@ trait 破坏性变更升 minor，三个模块同步升级。
 1. `:game` 独立进程还是主进程内 JVM（不影响契约，只影响 Android 实现）
 2. VPN 下多网络 DNS 合并（v0 按 `activeNetwork`）
 3. TUN/VpnService（v0 不支持）
+
+## 修订记录
+
+| 日期 | 修改 |
+|---|---|
+| 2026-12-12 | v0.1：初版；吸收评审的 installers/Jar、Android JRE、JVM 终态、JNI panic 与日志契约 |
+| 2026-12-12 | v0.2：实施进度与剩余项移入 `docs/TODO-platform-migration.md` |
+
