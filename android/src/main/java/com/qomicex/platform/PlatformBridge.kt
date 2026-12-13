@@ -296,10 +296,6 @@ object PlatformBridge {
         else -> "arm64"
     }
 
-    /**
-     * 启动 JVM。libjli 引导属 Phase 4；`JvmHost::supported()` 当前返回 false，
-     * 正常不会走到这里。保留显式异常，避免被误当成成功。
-     */
     /** 主进程：由应用安装的 JVM 服务启动器（GameServiceClient）。 */
     var jvmServiceLauncher: ((String) -> Long)? = null
     var jvmServiceStopper: ((Long) -> Unit)? = null
@@ -338,6 +334,21 @@ object PlatformBridge {
     @JvmStatic
     fun onJvmServiceLog(stream: Int, line: String) {
         serviceLogSink?.invoke(stream, line)
+    }
+
+    /**
+     * 主进程收到 AIDL 回调后回填 Rust 等待状态。
+     * `nativeOnJvmLog` 收的是 JSON 字符串数组，单条也必须包成数组。
+     */
+    @JvmStatic
+    fun deliverJvmLog(handle: Long, stream: Int, line: String) {
+        nativeOnJvmLog(handle, stream, "[" + JSONObject.quote(line) + "]")
+    }
+
+    /** 主进程收到 AIDL 退出回调后唤醒 Rust 侧等待方。 */
+    @JvmStatic
+    fun deliverJvmExit(handle: Long, code: Int) {
+        nativeOnJvmExit(handle, code)
     }
 
     /** 运行状态（Rust 侧按需轮询，当前为静态占位）。 */
