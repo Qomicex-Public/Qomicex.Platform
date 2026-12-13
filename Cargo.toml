@@ -14,6 +14,9 @@ thiserror = "2"
 log = "0.4"
 # 原生对话框的父窗口句柄。与 rfd / tauri 使用同一版本，避免两套 raw handle 类型。
 raw-window-handle = "0.6"
+# Android JVM：dlopen libjli 并用 JLI_Launch 启动（bin/java 在 Android 上不可 exec）。
+libloading = "0.8"
+libc = "0.2"
 # Android JNI 绑定在 Android target 上使用；同时用于本地 `--features android-check`
 # 的编译检查（宿主为 Tauri cdylib，由宿主导入符号，不单独 loadLibrary）。
 jni = "0.21"
