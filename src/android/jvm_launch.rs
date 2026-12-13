@@ -159,8 +159,12 @@ fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
         Ok(existing) if !existing.is_empty() => format!("{lib_path}:{existing}"),
         _ => lib_path,
     };
-    env.push(("LD_LIBRARY_PATH".into(), lib_path));
+    env.push(("LD_LIBRARY_PATH".into(), lib_path.clone()));
     let env_restore = apply_env(&env)?;
+    // bionic 的 linker 在进程启动后不再读 LD_LIBRARY_PATH，setenv 只能满足 JLI 自己的
+    // 前缀检查；JVM 的 classloader namespace 需要显式刷新，否则 libnio.so 依赖的
+    // libnet.so 会解析失败（UnsatisfiedLinkError: ... in namespace classloader-namespace）。
+    update_linker_library_path(&lib_path);
 
     let jli_path = plan.java_home.join("lib/libjli.so");
     if !jli_path.exists() {
@@ -290,6 +294,39 @@ fn promote_self_to_global() {
         if libc::dladdr(address, &mut info) != 0 && !info.dli_fname.is_null() {
             libc::dlopen(info.dli_fname, libc::RTLD_NOW | libc::RTLD_GLOBAL);
         }
+    }
+}
+
+/// bionic 的 linker 在进程启动后不再读 `LD_LIBRARY_PATH`；JVM 的 classloader
+/// namespace 需要显式刷新库搜索路径，否则 `libnio.so` 依赖的 `libnet.so` 解析失败。
+/// 与 PojavLauncher 同做法：优先 `android_update_LD_LIBRARY_PATH`，回退带前缀的变体。
+fn update_linker_library_path(path: &str) {
+    let Ok(path) = CString::new(path) else {
+        return;
+    };
+    // SAFETY: 只解析系统 libdl 的符号；path 在调用期间有效且未被释放。
+    unsafe {
+        let handle = libc::dlopen(c"libdl.so".as_ptr(), libc::RTLD_NOW);
+        if handle.is_null() {
+            return;
+        }
+        let mut update = std::ptr::null_mut();
+        for name in [
+            c"android_update_LD_LIBRARY_PATH",
+            c"__loader_android_update_LD_LIBRARY_PATH",
+        ] {
+            let symbol = libc::dlsym(handle, name.as_ptr());
+            if !symbol.is_null() {
+                update = symbol;
+                break;
+            }
+        }
+        // 两个符号都缺失时保持 setenv 的原有行为，不中断启动。
+        if update.is_null() {
+            return;
+        }
+        let call: unsafe extern "C" fn(*const libc::c_char) = std::mem::transmute(update);
+        call(path.as_ptr());
     }
 }
 
