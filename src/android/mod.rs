@@ -72,6 +72,15 @@ impl Paths for AndroidPaths {
         // Android 游戏目录由用户/安装器在 data_dir 下决定。
         None
     }
+
+    fn external_dir(&self) -> Option<PathBuf> {
+        let path = jni_bridge::external_dir().ok()?;
+        if path.as_os_str().is_empty() {
+            None
+        } else {
+            Some(path)
+        }
+    }
 }
 
 /// 未初始化时返回空路径并落日志：不 panic（路径接口无 Result），但绝不静默。

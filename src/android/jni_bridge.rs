@@ -110,6 +110,10 @@ pub fn temp_dir() -> Result<PathBuf, PlatformError> {
     platform_string("tempDir").map(PathBuf::from)
 }
 
+pub fn external_dir() -> Result<PathBuf, PlatformError> {
+    platform_string("externalDir").map(PathBuf::from)
+}
+
 pub fn jre_platform() -> Result<String, PlatformError> {
     platform_string("jrePlatform")
 }

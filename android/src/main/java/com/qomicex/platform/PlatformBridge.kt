@@ -81,6 +81,10 @@ object PlatformBridge {
     @JvmStatic
     fun jrePlatform(): String = "android-" + primaryAbi()
 
+    /** 外部可访问目录；存储不可用时返回空串（调用方按不可用处理）。 */
+    @JvmStatic
+    fun externalDir(): String = appContext.getExternalFilesDir(null)?.path ?: ""
+
     /**
      * 系统 DNS。约定返回 JSON 字符串数组；取不到时回 `[]`，不抛异常。
      */
