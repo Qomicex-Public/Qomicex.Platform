@@ -28,6 +28,10 @@ pub trait Paths: Send + Sync {
     fn temp_dir(&self) -> PathBuf;
     /// 默认游戏目录；Android 返回 `None`，调用方不得 `unwrap`。
     fn default_game_dir(&self) -> Option<PathBuf>;
+    /// 外部存储可访问目录（Android 为 `getExternalFilesDir(null)`），桌面无此概念。
+    fn external_dir(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 /// JVM 启动能力。
