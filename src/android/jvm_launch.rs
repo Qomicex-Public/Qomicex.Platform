@@ -172,6 +172,9 @@ fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
         return Err(format!("missing {}", jli_path.display()));
     }
 
+    // 必须在 JLI 之前：soname 注册后 libnio -> libnet 这类 DT_NEEDED 才有得可解析。
+    preload_jre_libraries(&plan.java_home);
+
     let redirect = Redirect::install(sink)?;
     let result = launch_jli(&jli_path, &argv);
     redirect.restore();
@@ -327,6 +330,38 @@ fn update_linker_library_path(path: &str) {
         }
         let call: unsafe extern "C" fn(*const libc::c_char) = std::mem::transmute(update);
         call(path.as_ptr());
+    }
+}
+
+/// 按绝对路径预加载 JRE 的 `.so`。bionic 的 `LD_LIBRARY_PATH` 与
+/// `android_update_LD_LIBRARY_PATH` 只影响默认 namespace，管不到 ART 的
+/// classloader namespace；先把库装进来，`DT_NEEDED`（libnio.so 依赖 libnet.so）
+/// 才会命中已加载的 soname，而不是去 namespace 里搜。与 PojavLauncher 一致。
+fn preload_jre_libraries(java_home: &Path) {
+    let mut libraries: Vec<PathBuf> = Vec::new();
+    for dir in [java_home.join("lib"), java_home.join("lib").join("server")] {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|extension| extension == "so") {
+                libraries.push(path);
+            }
+        }
+    }
+    // 两轮：库之间互相依赖时第一轮可能失败，第二轮补齐；单个失败忽略，
+    // 真正缺库仍会在 JVM 使用时报错。
+    for _ in 0..2 {
+        for library in &libraries {
+            let Ok(path) = CString::new(library.to_string_lossy().as_bytes()) else {
+                continue;
+            };
+            // SAFETY: 只加载本机 JRE 目录内的 .so，句柄保持存活不卸载。
+            unsafe {
+                libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+            }
+        }
     }
 }
 
