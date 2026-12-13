@@ -300,14 +300,44 @@ object PlatformBridge {
      * 启动 JVM。libjli 引导属 Phase 4；`JvmHost::supported()` 当前返回 false，
      * 正常不会走到这里。保留显式异常，避免被误当成成功。
      */
+    /** 主进程：由应用安装的 JVM 服务启动器（GameServiceClient）。 */
+    var jvmServiceLauncher: ((String) -> Long)? = null
+    var jvmServiceStopper: ((Long) -> Unit)? = null
+
+    /** :game 进程：GameService 调用 nativeRunJvm，Rust 通过 onJvmServiceLog 回传日志。 */
+    private var serviceLogSink: ((Int, String) -> Unit)? = null
+
+    /**
+     * 主进程入口：把 plan 交给 :game 服务进程执行 JLI。
+     * 真实启动由应用安装的 [jvmServiceLauncher] 完成（见 GameServiceClient）。
+     */
     @JvmStatic
     fun startJvm(planJson: String): Long {
-        throw UnsupportedOperationException("Android JVM launch is implemented in Phase 4")
+        val launcher = jvmServiceLauncher
+            ?: throw IllegalStateException("JVM 服务启动器未安装")
+        return launcher.invoke(planJson)
     }
 
     @JvmStatic
     fun stopJvm(handle: Long) {
-        // Phase 4：通过 JNI 请求 JVM 退出。
+        jvmServiceStopper?.invoke(handle)
+    }
+
+    /** :game 进程内阻塞执行；返回退出码（若 JLI 直接退出进程则不返回）。 */
+    @JvmStatic
+    fun runJvmInService(planJson: String, onLog: (Int, String) -> Unit): Int {
+        serviceLogSink = onLog
+        return try {
+            nativeRunJvm(planJson)
+        } finally {
+            serviceLogSink = null
+        }
+    }
+
+    /** Rust 在 :game 进程内的日志回调。 */
+    @JvmStatic
+    fun onJvmServiceLog(stream: Int, line: String) {
+        serviceLogSink?.invoke(stream, line)
     }
 
     /** 运行状态（Rust 侧按需轮询，当前为静态占位）。 */
@@ -316,6 +346,9 @@ object PlatformBridge {
 
     @JvmStatic
     private external fun nativeInitialize(data: String, cache: String, temp: String)
+
+    @JvmStatic
+    private external fun nativeRunJvm(planJson: String): Int
 
     @JvmStatic
     private external fun nativeOnJvmLog(handle: Long, stream: Int, linesJson: String)

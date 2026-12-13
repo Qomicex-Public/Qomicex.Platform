@@ -134,6 +134,17 @@ impl crate::JvmHandle for AndroidJvmHandle {
     }
 }
 
+/// `:game` 进程内的阻塞入口：JLI 正常退出时返回退出码；进程被 exit 终止则不会返回。
+pub(crate) fn run_blocking(plan: JvmLaunchPlan, sink: LogSink) -> i32 {
+    run(plan, &sink).unwrap_or_else(|error| {
+        sink(LogLine {
+            stream: LogStream::Stderr,
+            text: format!("[platform] JVM launch failed: {error}"),
+        });
+        -1
+    })
+}
+
 fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
     let argv = build_argv(&plan);
     // Android 链接器不会在 libjli 所在目录里找传递依赖（如 libnio -> libnet），
@@ -231,14 +242,23 @@ fn restore_env(restore: &[(String, Option<std::ffi::OsString>)]) {
 }
 
 fn launch_jli(jli_path: &Path, argv: &[CString]) -> Result<i32, String> {
-    // SAFETY: 只 dlopen 本机 JRE 自带的 libjli，符号签名与 JLI_Launch 的 C 声明一致；
-    // argv 的指针在调用期间保持有效，库在调用结束前不卸载。
+    // SAFETY: 只加载本机 JRE 自带的 libjli；argv 指针在调用期间有效，库不卸载。
     unsafe {
-        let library = libloading::Library::new(jli_path)
-            .map_err(|error| format!("dlopen {}: {error}", jli_path.display()))?;
-        let launch: libloading::Symbol<JliLaunch> = library
-            .get(b"JLI_Launch\0")
-            .map_err(|error| format!("dlsym JLI_Launch: {error}"))?;
+        promote_self_to_global();
+        let path = CString::new(jli_path.to_string_lossy().as_bytes())
+            .map_err(|_| format!("invalid jli path: {}", jli_path.display()))?;
+        let handle = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        if handle.is_null() {
+            return Err(format!(
+                "dlopen {}: {}",
+                jli_path.display(),
+                last_dl_error()
+            ));
+        }
+        let symbol = libc::dlsym(handle, c"JLI_Launch".as_ptr());
+        if symbol.is_null() {
+            return Err(format!("dlsym JLI_Launch: {}", last_dl_error()));
+        }
 
         let mut pointers: Vec<*mut libc::c_char> = argv
             .iter()
@@ -252,9 +272,35 @@ fn launch_jli(jli_path: &Path, argv: &[CString]) -> Result<i32, String> {
                 argv: *mut *mut libc::c_char,
             ) -> i32;
         }
-        let symbol = *launch as *mut libc::c_void;
         let code = qomicex_jli_launch(symbol, pointers.len() as i32, pointers.as_mut_ptr());
         Ok(code)
+    }
+}
+
+/// JNI 库默认以 RTLD_LOCAL 加载；先用 dladdr 找到自身并提升为 RTLD_GLOBAL，
+/// 之后 libjli 的 `exit` 才会解析到我们导出的符号。
+fn promote_self_to_global() {
+    // SAFETY: dladdr 对已加载符号总是安全；失败时保持 RTLD_LOCAL 并继续。
+    unsafe {
+        let mut info: libc::Dl_info = std::mem::zeroed();
+        let address = exit as *const () as *const libc::c_void;
+        if libc::dladdr(address, &mut info) != 0 && !info.dli_fname.is_null() {
+            libc::dlopen(info.dli_fname, libc::RTLD_NOW | libc::RTLD_GLOBAL);
+        }
+    }
+}
+
+fn last_dl_error() -> String {
+    // SAFETY: dlerror 返回线程内静态字符串或 null。
+    unsafe {
+        let error = libc::dlerror();
+        if error.is_null() {
+            "unknown dl error".to_string()
+        } else {
+            std::ffi::CStr::from_ptr(error)
+                .to_string_lossy()
+                .into_owned()
+        }
     }
 }
 
