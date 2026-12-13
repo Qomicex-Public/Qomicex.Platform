@@ -11,6 +11,8 @@
 #![allow(dead_code)]
 
 mod jni_bridge;
+#[cfg(target_os = "android")]
+mod jvm_launch;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -91,39 +93,28 @@ struct AndroidJvmHost;
 
 impl JvmHost for AndroidJvmHost {
     fn supported(&self) -> bool {
-        // Kotlin 侧 libjli 引导尚未实现（`startJvm` 会抛 UnsupportedOperationException）。
-        // 这里必须返回 false，调用方据此提示“当前平台不支持启动 JVM”，而不是等到启动时炸。
-        false
+        true
     }
 
     fn launch(
         &self,
-        _plan: JvmLaunchPlan,
-        _log_sink: Arc<dyn Fn(LogLine) + Send + Sync>,
+        plan: JvmLaunchPlan,
+        log_sink: Arc<dyn Fn(LogLine) + Send + Sync>,
     ) -> Result<Box<dyn JvmHandle>, PlatformError> {
-        Err(PlatformError::Unsupported(
-            "android JVM launch (libjli) is not implemented",
-        ))
-    }
-}
-
-struct AndroidJvmHandle {
-    handle: i64,
-    state: Arc<jni_bridge::WaitState>,
-}
-
-impl JvmHandle for AndroidJvmHandle {
-    fn pid(&self) -> Option<u32> {
-        // 进程内 JVM 没有独立 pid；Phase 4 若改为 :game 进程再返回。
-        None
-    }
-
-    fn wait(&self) -> Result<crate::ProcessExit, PlatformError> {
-        jni_bridge::wait(&self.state)
-    }
-
-    fn request_stop(&self) {
-        jni_bridge::request_stop(self.handle);
+        // jvm_launch 依赖 unix fd API，只在 android target 编译；android-check 宿主构建返回 Unsupported。
+        #[cfg(target_os = "android")]
+        {
+            Ok(Box::new(jvm_launch::AndroidJvmHandle::spawn(
+                plan, log_sink,
+            )?))
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = (plan, log_sink);
+            Err(PlatformError::Unsupported(
+                "android JVM launch requires android target",
+            ))
+        }
     }
 }
 
