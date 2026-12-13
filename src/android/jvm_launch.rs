@@ -151,7 +151,10 @@ fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
     // 必须显式把 JRE 的 lib 目录放进 LD_LIBRARY_PATH。
     let mut env = plan.env.clone();
     let java_home = plan.java_home.to_string_lossy();
-    let lib_path = format!("{java_home}/lib:{java_home}/lib/server");
+    // lib/server 必须排第一：JLI 的 RequiresSetenv() 检查 LD_LIBRARY_PATH 是否以
+    // <jre>/lib/server 开头，否则会 exec 自身一次；Android 禁止 exec 应用私有目录
+    // 的二进制，execv 失败后 JLI 直接 exit（java_md.c 的 JRE_ERROR4 路径）。
+    let lib_path = format!("{java_home}/lib/server:{java_home}/lib");
     let lib_path = match std::env::var("LD_LIBRARY_PATH") {
         Ok(existing) if !existing.is_empty() => format!("{lib_path}:{existing}"),
         _ => lib_path,
