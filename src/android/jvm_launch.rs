@@ -18,6 +18,20 @@ use crate::{JvmLaunchPlan, LaunchTarget, LogLine, LogStream, PlatformError, Proc
 
 type LogSink = Arc<dyn Fn(LogLine) + Send + Sync>;
 
+unsafe extern "C" {
+    fn qomicex_exit_impl(code: i32);
+}
+
+/// JLI_Launch 结束时调用 libc `exit`。rustc 的 cdylib 只导出 `#[unsafe(no_mangle)]`
+/// 的 Rust 符号，因此这里导出 `exit` 并转发给 C 实现：启动帧内 longjmp 回
+/// `qomicex_jli_launch`，其余情况 `_exit`。
+#[unsafe(no_mangle)]
+pub extern "C" fn exit(code: i32) {
+    // SAFETY: qomicex_exit_impl 只在两种情况下返回：未激活时 _exit 不返回；
+    // 激活时 longjmp，同样不返回。
+    unsafe { qomicex_exit_impl(code) };
+}
+
 /// `jint JLI_Launch(int argc, char **argv, int jargc, const char** jargv,
 ///                  int appclassc, const char** appclassv,
 ///                  const char* fullversion, const char* dotversion,
