@@ -154,7 +154,7 @@ object PlatformBridge {
                     type = "*/*"
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     val mimeTypes = collectMimeTypes(options)
-                    if (mimeTypes.isNotEmpty()) {
+                    if (mimeTypes != null && mimeTypes.isNotEmpty()) {
                         putExtra(Intent.EXTRA_MIME_TYPES, mimeTypes)
                     }
                 }
@@ -205,7 +205,7 @@ object PlatformBridge {
             return true
         }
         Thread {
-            respond(requestId, importDocument(uri))
+            respond(requestId, importDocument(requestId, uri))
         }.start()
         return true
     }
@@ -241,12 +241,13 @@ object PlatformBridge {
     /**
      * 媒体/下载等 provider 的 document id（如 `image:123`）不是卷路径，无法还原成
      * 文件系统路径。文件选择时复制到应用私有目录再返回路径；目录树不做复制，直接失败。
+     * 每次选择用独立子目录，避免同名文件互相覆盖。
      */
-    private fun importDocument(uri: Uri): String? {
+    private fun importDocument(requestId: Long, uri: Uri): String? {
         if (DocumentsContract.isTreeUri(uri)) return null
         val displayName = queryDisplayName(uri) ?: "picked-${System.currentTimeMillis()}"
         val safeName = displayName.replace('/', '_').replace('\\', '_')
-        val dir = File(appContext.filesDir, "imported").apply { mkdirs() }
+        val dir = File(appContext.filesDir, "imported/$requestId").apply { mkdirs() }
         val target = File(dir, safeName)
         return try {
             appContext.contentResolver.openInputStream(uri)?.use { input ->
@@ -267,7 +268,11 @@ object PlatformBridge {
         null
     }
 
-    private fun collectMimeTypes(options: JSONObject): Array<String> {
+    /**
+     * 扩展名 → MIME。任一扩展名无法映射时返回 null，调用方不设置 EXTRA_MIME_TYPES
+     * （选择器显示全部文件），避免 `application/octet-stream` 过滤掉 zip 等实际类型。
+     */
+    private fun collectMimeTypes(options: JSONObject): Array<String>? {
         val filters = options.optJSONArray("filters") ?: return emptyArray()
         val mimeTypes = linkedSetOf<String>()
         for (index in 0 until filters.length()) {
@@ -275,8 +280,8 @@ object PlatformBridge {
             for (extIndex in 0 until extensions.length()) {
                 val extension = extensions.optString(extIndex).lowercase()
                 if (extension.isEmpty()) continue
-                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
-                mimeTypes.add(mime ?: "application/octet-stream")
+                val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension) ?: return null
+                mimeTypes.add(mime)
             }
         }
         return mimeTypes.toTypedArray()
