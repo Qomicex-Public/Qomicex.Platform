@@ -18,20 +18,6 @@ use crate::{JvmLaunchPlan, LaunchTarget, LogLine, LogStream, PlatformError, Proc
 
 type LogSink = Arc<dyn Fn(LogLine) + Send + Sync>;
 
-unsafe extern "C" {
-    fn qomicex_exit_impl(code: i32);
-}
-
-/// JLI_Launch 结束时调用 libc `exit`。rustc 的 cdylib 只导出 `#[unsafe(no_mangle)]`
-/// 的 Rust 符号，因此这里导出 `exit` 并转发给 C 实现：启动帧内 longjmp 回
-/// `qomicex_jli_launch`，其余情况 `_exit`。
-#[unsafe(no_mangle)]
-pub extern "C" fn exit(code: i32) {
-    // SAFETY: qomicex_exit_impl 只在两种情况下返回：未激活时 _exit 不返回；
-    // 激活时 longjmp，同样不返回。
-    unsafe { qomicex_exit_impl(code) };
-}
-
 /// `jint JLI_Launch(int argc, char **argv, int jargc, const char** jargv,
 ///                  int appclassc, const char** appclassv,
 ///                  const char* fullversion, const char* dotversion,
@@ -254,7 +240,6 @@ fn restore_env(restore: &[(String, Option<std::ffi::OsString>)]) {
 fn launch_jli(jli_path: &Path, argv: &[CString]) -> Result<i32, String> {
     // SAFETY: 只加载本机 JRE 自带的 libjli；argv 指针在调用期间有效，库不卸载。
     unsafe {
-        promote_self_to_global();
         let path = CString::new(jli_path.to_string_lossy().as_bytes())
             .map_err(|_| format!("invalid jli path: {}", jli_path.display()))?;
         let handle = libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
@@ -274,29 +259,24 @@ fn launch_jli(jli_path: &Path, argv: &[CString]) -> Result<i32, String> {
             .iter()
             .map(|arg| arg.as_ptr() as *mut libc::c_char)
             .collect();
-        // 由 C 侧 setjmp 包住调用并截获 JLI 结束时的 exit()，避免退出宿主进程。
-        unsafe extern "C" {
-            fn qomicex_jli_launch(
-                symbol: *mut libc::c_void,
-                argc: i32,
-                argv: *mut *mut libc::c_char,
-            ) -> i32;
-        }
-        let code = qomicex_jli_launch(symbol, pointers.len() as i32, pointers.as_mut_ptr());
-        Ok(code)
-    }
-}
-
-/// JNI 库默认以 RTLD_LOCAL 加载；先用 dladdr 找到自身并提升为 RTLD_GLOBAL，
-/// 之后 libjli 的 `exit` 才会解析到我们导出的符号。
-fn promote_self_to_global() {
-    // SAFETY: dladdr 对已加载符号总是安全；失败时保持 RTLD_LOCAL 并继续。
-    unsafe {
-        let mut info: libc::Dl_info = std::mem::zeroed();
-        let address = exit as *const () as *const libc::c_void;
-        if libc::dladdr(address, &mut info) != 0 && !info.dli_fname.is_null() {
-            libc::dlopen(info.dli_fname, libc::RTLD_NOW | libc::RTLD_GLOBAL);
-        }
+        // JLI 结束时自己调用 exit()。:game 进程专职跑 JVM，进程随之结束即为预期行为。
+        let launch: JliLaunch = std::mem::transmute(symbol);
+        Ok(launch(
+            pointers.len() as i32,
+            pointers.as_mut_ptr(),
+            0,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            c"".as_ptr(),
+            c"".as_ptr(),
+            c"java".as_ptr(),
+            c"java".as_ptr(),
+            0,
+            1,
+            0,
+            0,
+        ))
     }
 }
 

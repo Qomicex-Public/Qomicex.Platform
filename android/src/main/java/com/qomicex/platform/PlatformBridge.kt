@@ -7,6 +7,7 @@ import android.app.Activity
 import android.app.Application
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Build
@@ -17,6 +18,7 @@ import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.lang.ref.WeakReference
@@ -80,13 +82,18 @@ object PlatformBridge {
     fun jrePlatform(): String = "android-" + primaryAbi()
 
     /**
-     * 系统 DNS。约定返回 JSON 字符串数组。
-     *
-     * TODO(Phase 4): 用 `ConnectivityManager.activeNetwork` + `LinkProperties.dnsServers` 读取；
-     * 当前返回空数组并由 Rust 侧记 warning，不伪装成“没有 DNS 需求”。
+     * 系统 DNS。约定返回 JSON 字符串数组；取不到时回 `[]`，不抛异常。
      */
     @JvmStatic
-    fun systemDns(): String = "[]"
+    fun systemDns(): String {
+        val manager = appContext.getSystemService(ConnectivityManager::class.java) ?: return "[]"
+        val properties = manager.getLinkProperties(manager.activeNetwork) ?: return "[]"
+        val array = JSONArray()
+        for (address in properties.dnsServers) {
+            array.put(address.hostAddress ?: continue)
+        }
+        return array.toString()
+    }
 
     /** 启用基址锁；WiFi 不可用或失败返回 0。 */
     @JvmStatic
