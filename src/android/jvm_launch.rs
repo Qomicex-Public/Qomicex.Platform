@@ -122,7 +122,17 @@ impl crate::JvmHandle for AndroidJvmHandle {
 
 fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
     let argv = build_argv(&plan);
-    let env_restore = apply_env(&plan.env)?;
+    // Android 链接器不会在 libjli 所在目录里找传递依赖（如 libnio -> libnet），
+    // 必须显式把 JRE 的 lib 目录放进 LD_LIBRARY_PATH。
+    let mut env = plan.env.clone();
+    let java_home = plan.java_home.to_string_lossy();
+    let lib_path = format!("{java_home}/lib:{java_home}/lib/server");
+    let lib_path = match std::env::var("LD_LIBRARY_PATH") {
+        Ok(existing) if !existing.is_empty() => format!("{lib_path}:{existing}"),
+        _ => lib_path,
+    };
+    env.push(("LD_LIBRARY_PATH".into(), lib_path));
+    let env_restore = apply_env(&env)?;
 
     let jli_path = plan.java_home.join("lib/libjli.so");
     if !jli_path.exists() {
