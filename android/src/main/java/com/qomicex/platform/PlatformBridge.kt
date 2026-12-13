@@ -190,11 +190,6 @@ object PlatformBridge {
             nativeOnDialogResult(requestId, errorJson("选择器没有返回位置"))
             return true
         }
-        val path = resolvePath(uri) ?: importDocument(uri)
-        if (path == null) {
-            nativeOnDialogResult(requestId, errorJson("无法读取所选位置（非本机存储且无法导入）"))
-            return true
-        }
         try {
             appContext.contentResolver.takePersistableUriPermission(
                 uri,
@@ -203,8 +198,24 @@ object PlatformBridge {
         } catch (_: Exception) {
             // 非 document provider 或未授权持久访问时不阻断本次选择。
         }
-        nativeOnDialogResult(requestId, JSONObject().put("path", path).toString())
+
+        // 目录树只做路径还原；文件可能来自媒体/云 provider，复制不能占主线程。
+        if (runCatching { DocumentsContract.isTreeUri(uri) }.getOrDefault(false)) {
+            respond(requestId, resolvePath(uri))
+            return true
+        }
+        Thread {
+            respond(requestId, importDocument(uri))
+        }.start()
         return true
+    }
+
+    private fun respond(requestId: Long, path: String?) {
+        if (path == null) {
+            nativeOnDialogResult(requestId, errorJson("无法读取所选位置（非本机存储且无法导入）"))
+            return
+        }
+        nativeOnDialogResult(requestId, JSONObject().put("path", path).toString())
     }
 
     /** 把 SAF 文档/树 URI 还原成本机绝对路径；其它 provider 返回 null。 */
