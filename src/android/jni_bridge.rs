@@ -15,7 +15,7 @@ use jni::objects::{JClass, JString, JValue};
 use jni::sys::{jint, jlong};
 use jni::{JNIEnv, JavaVM};
 
-use crate::{LogLine, LogStream, PlatformError, ProcessExit};
+use crate::{JvmLaunchPlan, LogLine, LogStream, PlatformError, ProcessExit};
 
 const BRIDGE_CLASS: &str = "com/qomicex/platform/PlatformBridge";
 
@@ -407,4 +407,51 @@ pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeOnDialogRe
         }
     }))
     .unwrap_or_else(|_| log::error!("[platform] nativeOnDialogResult panicked"));
+}
+
+/// `:game` 进程入口：Kotlin `GameService` 在后台线程调用，阻塞到 JVM 结束。
+/// 日志通过 Kotlin `PlatformBridge.onJvmServiceLog` 转发给服务，再由 AIDL 回到主进程。
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeRunJvm(
+    mut env: JNIEnv,
+    _class: JClass,
+    plan: JString,
+) -> jint {
+    let payload = match env.get_string(&plan) {
+        Ok(value) => String::from(value),
+        Err(error) => {
+            log::error!("[platform] nativeRunJvm plan decode: {error}");
+            return -1;
+        }
+    };
+    let plan: JvmLaunchPlan = match serde_json::from_str(&payload) {
+        Ok(plan) => plan,
+        Err(error) => {
+            log::error!("[platform] nativeRunJvm plan json: {error}");
+            return -1;
+        }
+    };
+    let sink: LogSink = Arc::new(|line: LogLine| {
+        let stream = if matches!(line.stream, LogStream::Stdout) {
+            0
+        } else {
+            1
+        };
+        let _ = with_env(|env| {
+            let class = bridge_class(env)?;
+            let text = env
+                .new_string(&line.text)
+                .map_err(|error| map_jni_error("service log", error))?;
+            env.call_static_method(
+                class,
+                "onJvmServiceLog",
+                "(ILjava/lang/String;)V",
+                &[JValue::Int(stream), JValue::Object(&text)],
+            )
+            .map_err(|error| map_jni_error("onJvmServiceLog", error))?;
+            Ok(())
+        });
+    });
+    crate::android::jvm_launch::run_blocking(plan, sink)
 }

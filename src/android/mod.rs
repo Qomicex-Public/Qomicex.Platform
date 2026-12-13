@@ -12,7 +12,7 @@
 
 mod jni_bridge;
 #[cfg(target_os = "android")]
-mod jvm_launch;
+pub(crate) mod jvm_launch;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -101,20 +101,31 @@ impl JvmHost for AndroidJvmHost {
         plan: JvmLaunchPlan,
         log_sink: Arc<dyn Fn(LogLine) + Send + Sync>,
     ) -> Result<Box<dyn JvmHandle>, PlatformError> {
-        // jvm_launch 依赖 unix fd API，只在 android target 编译；android-check 宿主构建返回 Unsupported。
-        #[cfg(target_os = "android")]
-        {
-            Ok(Box::new(jvm_launch::AndroidJvmHandle::spawn(
-                plan, log_sink,
-            )?))
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            let _ = (plan, log_sink);
-            Err(PlatformError::Unsupported(
-                "android JVM launch requires android target",
-            ))
-        }
+        // 主进程不直接起 JVM：序列化 plan 交给 Kotlin，由 :game 服务进程执行 JLI。
+        let payload = serde_json::to_string(&plan)
+            .map_err(|error| PlatformError::Failed(format!("launch plan: {error}")))?;
+        let (handle, state) = jni_bridge::launch(&payload, log_sink)?;
+        Ok(Box::new(AndroidJvmHandle { handle, state }))
+    }
+}
+
+struct AndroidJvmHandle {
+    handle: i64,
+    state: Arc<jni_bridge::WaitState>,
+}
+
+impl JvmHandle for AndroidJvmHandle {
+    fn pid(&self) -> Option<u32> {
+        // 游戏在 :game 进程，pid 由服务侧持有；v0 不暴露。
+        None
+    }
+
+    fn wait(&self) -> Result<crate::ProcessExit, PlatformError> {
+        jni_bridge::wait(&self.state)
+    }
+
+    fn request_stop(&self) {
+        jni_bridge::request_stop(self.handle);
     }
 }
 
