@@ -230,26 +230,16 @@ fn launch_jli(jli_path: &Path, argv: &[CString]) -> Result<i32, String> {
             .iter()
             .map(|arg| arg.as_ptr() as *mut libc::c_char)
             .collect();
-        let empty = CString::new("").expect("empty cstring");
-        let pname = CString::new("java").expect("pname cstring");
-        let lname = CString::new("java").expect("lname cstring");
-
-        let code = launch(
-            pointers.len() as i32,
-            pointers.as_mut_ptr(),
-            0,
-            std::ptr::null_mut(),
-            0,
-            std::ptr::null_mut(),
-            empty.as_ptr(),
-            empty.as_ptr(),
-            pname.as_ptr(),
-            lname.as_ptr(),
-            0,
-            1,
-            0,
-            0,
-        );
+        // 由 C 侧 setjmp 包住调用并截获 JLI 结束时的 exit()，避免退出宿主进程。
+        unsafe extern "C" {
+            fn qomicex_jli_launch(
+                symbol: *mut libc::c_void,
+                argc: i32,
+                argv: *mut *mut libc::c_char,
+            ) -> i32;
+        }
+        let symbol = *launch as *mut libc::c_void;
+        let code = qomicex_jli_launch(symbol, pointers.len() as i32, pointers.as_mut_ptr());
         Ok(code)
     }
 }
