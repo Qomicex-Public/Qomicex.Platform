@@ -17,7 +17,9 @@ static _Thread_local jmp_buf qomicex_exit_env;
 static _Thread_local int qomicex_exit_active;
 static _Thread_local int qomicex_exit_code;
 
-void exit(int code) {
+// 注意：不在这里定义 exit。rustc 的 cdylib 只会导出 crate 内 #[no_mangle] 的 Rust 符号，
+// C 静态库符号会被 --exclude-libs 本地化；由 Rust 侧导出 exit 并转发到本函数。
+void qomicex_exit_impl(int code) {
     if (qomicex_exit_active) {
         qomicex_exit_active = 0;
         qomicex_exit_code = code;
