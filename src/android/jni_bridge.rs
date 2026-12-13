@@ -153,6 +153,41 @@ fn handles() -> &'static Mutex<HashMap<i64, Arc<WaitState>>> {
     HANDLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Kotlin 侧可能在 `startJvm` 返回前就送出终态（例如 `bindService` 失败时同步回调），
+/// 此时 handle 尚未登记，直接丢弃会让 `wait()` 永久阻塞。先缓存，登记时补偿。
+static EARLY_EXITS: OnceLock<Mutex<HashMap<i64, i32>>> = OnceLock::new();
+
+fn early_exits() -> &'static Mutex<HashMap<i64, i32>> {
+    EARLY_EXITS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 把终态写入等待状态并唤醒等待方；调用方需保证 handle 已从注册表移除。
+fn settle(state: &WaitState, code: i32) {
+    let exit = ProcessExit {
+        code,
+        success: code == 0,
+    };
+    *state.exit.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(exit);
+    state.ready.notify_all();
+}
+
+/// 登记等待状态；若终态在登记前已到达，立即结算。
+fn register(handle: i64, state: Arc<WaitState>) {
+    if let Ok(mut map) = handles().lock() {
+        map.insert(handle, state.clone());
+    }
+    let early = early_exits()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&handle));
+    if let Some(code) = early {
+        if let Ok(mut map) = handles().lock() {
+            map.remove(&handle);
+        }
+        settle(&state, code);
+    }
+}
+
 pub(crate) fn launch(
     plan_json: &str,
     log_sink: LogSink,
@@ -178,9 +213,7 @@ pub(crate) fn launch(
         ready: Condvar::new(),
         sink: Mutex::new(Some(log_sink)),
     });
-    if let Ok(mut map) = handles().lock() {
-        map.insert(handle, state.clone());
-    }
+    register(handle, state.clone());
     Ok((handle, state))
 }
 
@@ -292,13 +325,14 @@ pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeOnJvmExit(
             .lock()
             .ok()
             .and_then(|mut map| map.remove(&handle));
-        if let Some(state) = state {
-            let exit = ProcessExit {
-                code,
-                success: code == 0,
-            };
-            *state.exit.lock().unwrap_or_else(|p| p.into_inner()) = Some(exit);
-            state.ready.notify_all();
+        match state {
+            Some(state) => settle(&state, code),
+            // 终态早于登记：缓存，等 launch 登记时补偿。
+            None => {
+                if let Ok(mut map) = early_exits().lock() {
+                    map.insert(handle, code);
+                }
+            }
         }
     }))
     .unwrap_or_else(|_| log::error!("[platform] nativeOnJvmExit panicked"));
@@ -454,4 +488,30 @@ pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeRunJvm(
         });
     });
     crate::android::jvm_launch::run_blocking(plan, sink)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn early_exit_settles_state_registered_later() {
+        let handle = i64::MIN + 7;
+        early_exits().lock().unwrap().insert(handle, 7);
+        let state = Arc::new(WaitState {
+            exit: Mutex::new(None),
+            ready: Condvar::new(),
+            sink: Mutex::new(None),
+        });
+        register(handle, state.clone());
+        let exit = state
+            .exit
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("early exit should be applied on register");
+        assert_eq!(exit.code, 7);
+        assert!(!exit.success);
+        assert!(!handles().lock().unwrap().contains_key(&handle));
+    }
 }
