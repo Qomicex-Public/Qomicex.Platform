@@ -15,6 +15,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
+import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import org.json.JSONObject
 import java.io.File
@@ -189,9 +190,9 @@ object PlatformBridge {
             nativeOnDialogResult(requestId, errorJson("选择器没有返回位置"))
             return true
         }
-        val path = resolvePath(uri)
+        val path = resolvePath(uri) ?: importDocument(uri)
         if (path == null) {
-            nativeOnDialogResult(requestId, errorJson("无法把所选位置解析为文件路径（仅支持本机存储）"))
+            nativeOnDialogResult(requestId, errorJson("无法读取所选位置（非本机存储且无法导入）"))
             return true
         }
         try {
@@ -224,6 +225,35 @@ object PlatformBridge {
             else -> File("/storage/${parts[0]}", parts[1])
         }
         return if (file.exists()) file.absolutePath else null
+    }
+
+    /**
+     * 媒体/下载等 provider 的 document id（如 `image:123`）不是卷路径，无法还原成
+     * 文件系统路径。文件选择时复制到应用私有目录再返回路径；目录树不做复制，直接失败。
+     */
+    private fun importDocument(uri: Uri): String? {
+        if (DocumentsContract.isTreeUri(uri)) return null
+        val displayName = queryDisplayName(uri) ?: "picked-${System.currentTimeMillis()}"
+        val safeName = displayName.replace('/', '_').replace('\\', '_')
+        val dir = File(appContext.filesDir, "imported").apply { mkdirs() }
+        val target = File(dir, safeName)
+        return try {
+            appContext.contentResolver.openInputStream(uri)?.use { input ->
+                target.outputStream().use { output -> input.copyTo(output) }
+            } ?: return null
+            target.absolutePath
+        } catch (_: Exception) {
+            target.delete()
+            null
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = try {
+        appContext.contentResolver
+            .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    } catch (_: Exception) {
+        null
     }
 
     private fun collectMimeTypes(options: JSONObject): Array<String> {
