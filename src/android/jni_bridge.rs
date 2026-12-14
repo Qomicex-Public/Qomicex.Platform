@@ -11,6 +11,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+#[cfg(target_os = "android")]
+use jni::objects::JObject;
 use jni::objects::{JClass, JString, JValue};
 use jni::sys::{jint, jlong};
 use jni::{JNIEnv, JavaVM};
@@ -340,6 +342,68 @@ pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeOnJvmExit(
         }
     }))
     .unwrap_or_else(|_| log::error!("[platform] nativeOnJvmExit panicked"));
+}
+
+// ── 窗口层（EGL 桥）─────────────────────────────────
+
+/// Kotlin `PlatformBridge.setupBridgeWindow(surface)`：把 Surface 交给 EGL 桥。
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeSetupBridgeWindow(
+    mut env: JNIEnv,
+    _class: JClass,
+    surface: JObject,
+) -> jni::sys::jboolean {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::egl_bridge::setup_bridge_window(&mut env, &surface)
+    }));
+    match outcome {
+        Ok(Ok(())) => 1,
+        Ok(Err(error)) => {
+            log::error!("[platform] nativeSetupBridgeWindow failed: {error}");
+            0
+        }
+        Err(_) => {
+            log::error!("[platform] nativeSetupBridgeWindow panicked");
+            0
+        }
+    }
+}
+
+/// Kotlin `PlatformBridge.onSurfaceChanged(width, height)`：重建窗口表面。
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeOnSurfaceChanged(
+    mut _env: JNIEnv,
+    _class: JClass,
+    width: jint,
+    height: jint,
+) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::egl_bridge::surface_changed(width, height)
+    }));
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::error!("[platform] nativeOnSurfaceChanged failed: {error}"),
+        Err(_) => log::error!("[platform] nativeOnSurfaceChanged panicked"),
+    }
+}
+
+/// Kotlin `PlatformBridge.onSurfaceDestroyed()`：解绑并释放窗口表面。
+#[cfg(target_os = "android")]
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeOnSurfaceDestroyed(
+    mut _env: JNIEnv,
+    _class: JClass,
+) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        super::egl_bridge::surface_destroyed()
+    }));
+    match outcome {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => log::error!("[platform] nativeOnSurfaceDestroyed failed: {error}"),
+        Err(_) => log::error!("[platform] nativeOnSurfaceDestroyed panicked"),
+    }
 }
 
 // ── 文件/目录选择 ─────────────────────────────────────

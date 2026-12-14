@@ -10,6 +10,8 @@
 
 #![allow(dead_code)]
 
+#[cfg(target_os = "android")]
+mod egl_bridge;
 mod jni_bridge;
 #[cfg(target_os = "android")]
 pub(crate) mod jvm_launch;
