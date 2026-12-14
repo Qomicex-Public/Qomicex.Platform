@@ -17,6 +17,7 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.view.Surface
 import android.webkit.MimeTypeMap
 import org.json.JSONArray
 import org.json.JSONObject
@@ -366,6 +367,25 @@ object PlatformBridge {
     @JvmStatic
     fun pollJvm(handle: Long): String = "{}"
 
+    /**
+     * 把 Activity 的 Surface 交给 native EGL 桥；失败返回 false（native 侧已落日志）。
+     * 已初始化时幂等，换新 Surface 前必须先 [onSurfaceDestroyed]。
+     */
+    @JvmStatic
+    fun setupBridgeWindow(surface: Surface): Boolean = nativeSetupBridgeWindow(surface)
+
+    /** Surface 尺寸变化：更新窗口尺寸并重建 EGL 窗口表面。 */
+    @JvmStatic
+    fun onSurfaceChanged(width: Int, height: Int) {
+        nativeOnSurfaceChanged(width, height)
+    }
+
+    /** Surface 销毁：解绑并释放 EGL 窗口表面。 */
+    @JvmStatic
+    fun onSurfaceDestroyed() {
+        nativeOnSurfaceDestroyed()
+    }
+
     @JvmStatic
     private external fun nativeInitialize(data: String, cache: String, temp: String)
 
@@ -380,4 +400,13 @@ object PlatformBridge {
 
     @JvmStatic
     private external fun nativeOnDialogResult(requestId: Long, resultJson: String)
+
+    @JvmStatic
+    private external fun nativeSetupBridgeWindow(surface: Surface): Boolean
+
+    @JvmStatic
+    private external fun nativeOnSurfaceChanged(width: Int, height: Int)
+
+    @JvmStatic
+    private external fun nativeOnSurfaceDestroyed()
 }
