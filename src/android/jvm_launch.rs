@@ -133,19 +133,22 @@ pub(crate) fn run_blocking(plan: JvmLaunchPlan, sink: LogSink) -> i32 {
 
 fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
     let argv = build_argv(&plan);
+    let renderer = jvm_arg_value(&plan.jvm_args, "qomicex.renderer");
+    let libname = jvm_arg_value(&plan.jvm_args, "org.lwjgl.opengl.libname");
+    let mut env = plan.env.clone();
+    if let Some(renderer) = renderer {
+        if !apply_renderer_env(&mut env, renderer) {
+            log::warn!("[platform] unknown android renderer: {renderer}");
+        }
+    }
     // Android 链接器不会在 libjli 所在目录里找传递依赖（如 libnio -> libnet），
     // 必须显式把 JRE 的 lib 目录放进 LD_LIBRARY_PATH。
-    let mut env = plan.env.clone();
-    let java_home = plan.java_home.to_string_lossy();
-    // lib/server 必须排第一：JLI 的 RequiresSetenv() 检查 LD_LIBRARY_PATH 是否以
-    // <jre>/lib/server 开头，否则会 exec 自身一次；Android 禁止 exec 应用私有目录
-    // 的二进制，execv 失败后 JLI 直接 exit（java_md.c 的 JRE_ERROR4 路径）。
-    let lib_path = format!("{java_home}/lib/server:{java_home}/lib");
-    let lib_path = match std::env::var("LD_LIBRARY_PATH") {
-        Ok(existing) if !existing.is_empty() => format!("{lib_path}:{existing}"),
-        _ => lib_path,
-    };
+    let existing_ld = std::env::var("LD_LIBRARY_PATH").ok();
+    let lib_path = library_search_path(&plan.java_home, libname, existing_ld.as_deref());
     env.push(("LD_LIBRARY_PATH".into(), lib_path.clone()));
+    log::info!("[platform] renderer={}", renderer.unwrap_or("<unset>"));
+    log::info!("[platform] opengl libname={}", libname.unwrap_or("<unset>"));
+    log::info!("[platform] LD_LIBRARY_PATH={lib_path}");
     let env_restore = apply_env(&env)?;
     // bionic 的 linker 在进程启动后不再读 LD_LIBRARY_PATH，setenv 只能满足 JLI 自己的
     // 前缀检查；JVM 的 classloader namespace 需要显式刷新，否则 libnio.so 依赖的
@@ -213,6 +216,62 @@ fn join_classpath(entries: &[PathBuf]) -> String {
         .map(|entry| entry.to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join(":")
+}
+
+fn jvm_arg_value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
+    let prefix = format!("-D{key}=");
+    args.iter().rev().find_map(|arg| arg.strip_prefix(&prefix))
+}
+
+fn apply_renderer_env(env: &mut Vec<(String, String)>, renderer: &str) -> bool {
+    let vars: &[(&str, &str)] = match renderer {
+        "ng-gl4es" => &[
+            ("LIBGL_ES", "3"),
+            ("LIBGL_GL", "31"),
+            ("LIBGL_NORMALIZE", "1"),
+            ("LIBGL_MIPMAP", "3"),
+            ("LIBGL_NOERROR", "1"),
+        ],
+        "zink" => &[
+            ("GALLIUM_DRIVER", "zink"),
+            ("MESA_GL_VERSION_OVERRIDE", "3.3"),
+            ("MESA_LOADER_DRIVER_OVERRIDE", "zink"),
+        ],
+        _ => return false,
+    };
+    for (key, value) in vars {
+        if !env.iter().any(|(existing, _)| existing == key) {
+            env.push(((*key).to_string(), (*value).to_string()));
+        }
+    }
+    true
+}
+
+fn libname_dir(libname: &str) -> Option<String> {
+    let path = Path::new(libname);
+    if !path.is_absolute() {
+        return None;
+    }
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .map(|parent| parent.to_string_lossy().into_owned())
+}
+
+fn library_search_path(java_home: &Path, libname: Option<&str>, existing: Option<&str>) -> String {
+    let java_home = java_home.to_string_lossy();
+    // lib/server 必须排第一：JLI 的 RequiresSetenv() 检查 LD_LIBRARY_PATH 是否以
+    // <jre>/lib/server 开头，否则会 exec 自身一次；Android 禁止 exec 应用私有目录
+    // 的二进制，execv 失败后 JLI 直接 exit（java_md.c 的 JRE_ERROR4 路径）。
+    // renderer 目录紧随其后，优先于 JRE 自身的 lib 目录。
+    let mut entries = vec![format!("{java_home}/lib/server")];
+    if let Some(dir) = libname.and_then(libname_dir) {
+        entries.push(dir);
+    }
+    entries.push(format!("{java_home}/lib"));
+    if let Some(existing) = existing.filter(|value| !value.is_empty()) {
+        entries.push(existing.to_string());
+    }
+    entries.join(":")
 }
 
 fn apply_env(
@@ -456,5 +515,79 @@ fn destroy_java_vm(libjvm_path: &Path) {
             let destroy = (*vm).destroy_java_vm;
             let _ = destroy(vm);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn strings(values: &[&str]) -> Vec<String> {
+        values.iter().map(|value| (*value).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_renderer_and_bare_soname() {
+        let args = strings(&[
+            "-Xmx1G",
+            "-Dqomicex.renderer=ng-gl4es",
+            "-Dorg.lwjgl.opengl.libname=libGLESv2.so",
+        ]);
+        let renderer = jvm_arg_value(&args, "qomicex.renderer");
+        let libname = jvm_arg_value(&args, "org.lwjgl.opengl.libname");
+        assert_eq!(renderer, Some("ng-gl4es"));
+        assert_eq!(libname, Some("libGLESv2.so"));
+        assert_eq!(libname.and_then(libname_dir), None);
+        let path = library_search_path(Path::new("/data/jre"), libname, Some("/vendor/lib"));
+        assert_eq!(path, "/data/jre/lib/server:/data/jre/lib:/vendor/lib");
+        let mut env = Vec::new();
+        assert!(apply_renderer_env(&mut env, renderer.unwrap()));
+        assert_eq!(
+            env,
+            vec![
+                ("LIBGL_ES".into(), "3".into()),
+                ("LIBGL_GL".into(), "31".into()),
+                ("LIBGL_NORMALIZE".into(), "1".into()),
+                ("LIBGL_MIPMAP".into(), "3".into()),
+                ("LIBGL_NOERROR".into(), "1".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn absolute_libname_contributes_parent_directory() {
+        let args = strings(&[
+            "-Dqomicex.renderer=zink",
+            "-Dorg.lwjgl.opengl.libname=/data/renderers/zink/libGL.so.1",
+        ]);
+        let renderer = jvm_arg_value(&args, "qomicex.renderer");
+        let libname = jvm_arg_value(&args, "org.lwjgl.opengl.libname");
+        assert_eq!(renderer, Some("zink"));
+        assert_eq!(
+            libname.and_then(libname_dir),
+            Some("/data/renderers/zink".into())
+        );
+        let path = library_search_path(Path::new("/data/jre"), libname, None);
+        assert_eq!(
+            path,
+            "/data/jre/lib/server:/data/renderers/zink:/data/jre/lib"
+        );
+        let mut env = vec![("GALLIUM_DRIVER".into(), "llvmpipe".into())];
+        assert!(apply_renderer_env(&mut env, renderer.unwrap()));
+        assert_eq!(
+            env,
+            vec![
+                ("GALLIUM_DRIVER".into(), "llvmpipe".into()),
+                ("MESA_GL_VERSION_OVERRIDE".into(), "3.3".into()),
+                ("MESA_LOADER_DRIVER_OVERRIDE".into(), "zink".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn unknown_renderer_leaves_env_untouched() {
+        let mut env = vec![("FOO".into(), "bar".into())];
+        assert!(!apply_renderer_env(&mut env, "unknown"));
+        assert_eq!(env, vec![("FOO".into(), "bar".into())]);
     }
 }
