@@ -164,9 +164,23 @@ fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
     // 必须在 JLI 之前：soname 注册后 libnio -> libnet 这类 DT_NEEDED 才有得可解析。
     preload_jre_libraries(&plan.java_home);
 
+    // 进程内 JVM 不走 spawn，必须自己切到实例工作目录，否则相对路径（logs/latest.log 等）落到 /。
+    let previous_dir = match &plan.cwd {
+        Some(cwd) => {
+            let previous = std::env::current_dir().ok();
+            std::env::set_current_dir(cwd)
+                .map_err(|error| format!("切换工作目录失败 {}: {error}", cwd.display()))?;
+            previous
+        }
+        None => None,
+    };
+
     let redirect = Redirect::install(sink)?;
     let result = launch_jli(&jli_path, &argv);
     redirect.restore();
+    if let Some(previous) = previous_dir {
+        let _ = std::env::set_current_dir(previous);
+    }
     restore_env(&env_restore);
     result
 }
@@ -226,6 +240,9 @@ fn jvm_arg_value<'a>(args: &'a [String], key: &str) -> Option<&'a str> {
 fn apply_renderer_env(env: &mut Vec<(String, String)>, renderer: &str) -> bool {
     let vars: &[(&str, &str)] = match renderer {
         "ng-gl4es" => &[
+            // libpojavexec 的 pojavInitOpenGL 直接 strcmp(getenv(...))，缺省会空指针崩溃。
+            ("POJAV_RENDERER", "opengles"),
+            ("FORCE_VSYNC", "false"),
             ("LIBGL_ES", "3"),
             ("LIBGL_GL", "31"),
             ("LIBGL_NORMALIZE", "1"),
@@ -233,6 +250,8 @@ fn apply_renderer_env(env: &mut Vec<(String, String)>, renderer: &str) -> bool {
             ("LIBGL_NOERROR", "1"),
         ],
         "zink" => &[
+            ("POJAV_RENDERER", "vulkan_zink"),
+            ("FORCE_VSYNC", "false"),
             ("GALLIUM_DRIVER", "zink"),
             ("MESA_GL_VERSION_OVERRIDE", "3.3"),
             ("MESA_LOADER_DRIVER_OVERRIDE", "zink"),
@@ -545,6 +564,8 @@ mod tests {
         assert_eq!(
             env,
             vec![
+                ("POJAV_RENDERER".into(), "opengles".into()),
+                ("FORCE_VSYNC".into(), "false".into()),
                 ("LIBGL_ES".into(), "3".into()),
                 ("LIBGL_GL".into(), "31".into()),
                 ("LIBGL_NORMALIZE".into(), "1".into()),
@@ -578,6 +599,8 @@ mod tests {
             env,
             vec![
                 ("GALLIUM_DRIVER".into(), "llvmpipe".into()),
+                ("POJAV_RENDERER".into(), "vulkan_zink".into()),
+                ("FORCE_VSYNC".into(), "false".into()),
                 ("MESA_GL_VERSION_OVERRIDE".into(), "3.3".into()),
                 ("MESA_LOADER_DRIVER_OVERRIDE".into(), "zink".into()),
             ]
