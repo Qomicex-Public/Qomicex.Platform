@@ -241,13 +241,19 @@ fn apply_renderer_env(env: &mut Vec<(String, String)>, renderer: &str) -> bool {
     let vars: &[(&str, &str)] = match renderer {
         "ng-gl4es" => &[
             // libpojavexec 的 pojavInitOpenGL 直接 strcmp(getenv(...))，缺省会空指针崩溃。
-            ("POJAV_RENDERER", "opengles"),
+            ("POJAV_RENDERER", "opengles3"),
+            ("POJAVEXEC_EGL", "libEGL.so"),
             ("FORCE_VSYNC", "false"),
             ("LIBGL_ES", "3"),
             ("LIBGL_GL", "31"),
             ("LIBGL_NORMALIZE", "1"),
             ("LIBGL_MIPMAP", "3"),
+            ("LIBGL_NOINTOVLHACK", "1"),
             ("LIBGL_NOERROR", "1"),
+            ("LIBGL_USE_MC_COLOR", "1"),
+            // GL4ES 构造时的硬件检测会新建 pbuffer EGL 上下文并在结尾清掉当前上下文，
+            // 之后游戏自己的 GLES 调用全部变成 no current context，必须跳过。
+            ("LIBGL_NOTEST", "1"),
         ],
         "zink" => &[
             ("POJAV_RENDERER", "vulkan_zink"),
@@ -564,13 +570,17 @@ mod tests {
         assert_eq!(
             env,
             vec![
-                ("POJAV_RENDERER".into(), "opengles".into()),
+                ("POJAV_RENDERER".into(), "opengles3".into()),
+                ("POJAVEXEC_EGL".into(), "libEGL.so".into()),
                 ("FORCE_VSYNC".into(), "false".into()),
                 ("LIBGL_ES".into(), "3".into()),
                 ("LIBGL_GL".into(), "31".into()),
                 ("LIBGL_NORMALIZE".into(), "1".into()),
                 ("LIBGL_MIPMAP".into(), "3".into()),
+                ("LIBGL_NOINTOVLHACK".into(), "1".into()),
                 ("LIBGL_NOERROR".into(), "1".into()),
+                ("LIBGL_USE_MC_COLOR".into(), "1".into()),
+                ("LIBGL_NOTEST".into(), "1".into()),
             ]
         );
     }
