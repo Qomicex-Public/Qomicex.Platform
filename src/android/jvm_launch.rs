@@ -163,6 +163,7 @@ fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
 
     // 必须在 JLI 之前：soname 注册后 libnio -> libnet 这类 DT_NEEDED 才有得可解析。
     preload_jre_libraries(&plan.java_home);
+    preload_renderer_library(libname);
 
     // 进程内 JVM 不走 spawn，必须自己切到实例工作目录，否则相对路径（logs/latest.log 等）落到 /。
     let previous_dir = match &plan.cwd {
@@ -251,9 +252,6 @@ fn apply_renderer_env(env: &mut Vec<(String, String)>, renderer: &str) -> bool {
             ("LIBGL_NOINTOVLHACK", "1"),
             ("LIBGL_NOERROR", "1"),
             ("LIBGL_USE_MC_COLOR", "1"),
-            // GL4ES 构造时的硬件检测会新建 pbuffer EGL 上下文并在结尾清掉当前上下文，
-            // 之后游戏自己的 GLES 调用全部变成 no current context，必须跳过。
-            ("LIBGL_NOTEST", "1"),
         ],
         "zink" => &[
             ("POJAV_RENDERER", "vulkan_zink"),
@@ -270,6 +268,30 @@ fn apply_renderer_env(env: &mut Vec<(String, String)>, renderer: &str) -> bool {
         }
     }
     true
+}
+
+/// 在游戏 JVM 创建 EGL 上下文之前先载入渲染器库：GL4ES 的构造函数会自建
+/// pbuffer 上下文做硬件检测（拿 GL_MAX_TEXTURE_SIZE），并清空当前线程的 EGL
+/// 上下文。若等 LWJGL 在游戏上下文 current 后加载，会把游戏上下文一起清掉。
+fn preload_renderer_library(libname: Option<&str>) {
+    let Some(libname) = libname else { return };
+    let path = Path::new(libname);
+    if !path.is_absolute() || !path.is_file() {
+        return;
+    }
+    let Ok(c_path) = CString::new(libname) else {
+        return;
+    };
+    // SAFETY: 只 dlopen 已下载的渲染器 .so，不卸载。
+    let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+    if handle.is_null() {
+        log::warn!(
+            "[platform] preload renderer failed: {libname}: {}",
+            last_dl_error()
+        );
+    } else {
+        log::info!("[platform] preloaded renderer library {libname}");
+    }
 }
 
 fn libname_dir(libname: &str) -> Option<String> {
@@ -580,7 +602,6 @@ mod tests {
                 ("LIBGL_NOINTOVLHACK".into(), "1".into()),
                 ("LIBGL_NOERROR".into(), "1".into()),
                 ("LIBGL_USE_MC_COLOR".into(), "1".into()),
-                ("LIBGL_NOTEST".into(), "1".into()),
             ]
         );
     }
