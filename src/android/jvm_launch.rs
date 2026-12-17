@@ -263,6 +263,7 @@ fn apply_renderer_env(env: &mut Vec<(String, String)>, renderer: &str) -> bool {
         // 官方 MobileGlues 插件 APK 的 pojavEnv 元数据。
         "mobileglues" => &[
             ("POJAV_RENDERER", "opengles3"),
+            ("FORCE_VSYNC", "false"),
             ("POJAVEXEC_EGL", "libmobileglues.so"),
             ("LIBGL_EGL", "libmobileglues.so"),
             ("LIBGL_ES", "3"),
@@ -654,6 +655,7 @@ mod tests {
             env,
             vec![
                 ("POJAV_RENDERER".into(), "opengles3".into()),
+                ("FORCE_VSYNC".into(), "false".into()),
                 ("POJAVEXEC_EGL".into(), "libmobileglues.so".into()),
                 ("LIBGL_EGL".into(), "libmobileglues.so".into()),
                 ("LIBGL_ES".into(), "3".into()),
