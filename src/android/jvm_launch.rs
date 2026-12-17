@@ -260,6 +260,14 @@ fn apply_renderer_env(env: &mut Vec<(String, String)>, renderer: &str) -> bool {
             ("MESA_GL_VERSION_OVERRIDE", "3.3"),
             ("MESA_LOADER_DRIVER_OVERRIDE", "zink"),
         ],
+        // 官方 MobileGlues 插件 APK 的 pojavEnv 元数据。
+        "mobileglues" => &[
+            ("POJAV_RENDERER", "opengles3"),
+            ("POJAVEXEC_EGL", "libmobileglues.so"),
+            ("LIBGL_EGL", "libmobileglues.so"),
+            ("LIBGL_ES", "3"),
+            ("MG_COUNT_LAUNCH", "1"),
+        ],
         _ => return false,
     };
     for (key, value) in vars {
@@ -636,6 +644,25 @@ mod tests {
                 ("MESA_LOADER_DRIVER_OVERRIDE".into(), "zink".into()),
             ]
         );
+    }
+
+    #[test]
+    fn mobileglues_renderer_derives_plugin_env() {
+        let mut env = Vec::new();
+        assert!(apply_renderer_env(&mut env, "mobileglues"));
+        assert_eq!(
+            env,
+            vec![
+                ("POJAV_RENDERER".into(), "opengles3".into()),
+                ("POJAVEXEC_EGL".into(), "libmobileglues.so".into()),
+                ("LIBGL_EGL".into(), "libmobileglues.so".into()),
+                ("LIBGL_ES".into(), "3".into()),
+                ("MG_COUNT_LAUNCH".into(), "1".into()),
+            ]
+        );
+        let mut existing = vec![("LIBGL_ES".into(), "2".into())];
+        assert!(apply_renderer_env(&mut existing, "mobileglues"));
+        assert_eq!(existing.first(), Some(&("LIBGL_ES".into(), "2".into())));
     }
 
     #[test]
