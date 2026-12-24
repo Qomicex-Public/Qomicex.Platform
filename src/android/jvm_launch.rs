@@ -161,10 +161,6 @@ fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
         return Err(format!("missing {}", jli_path.display()));
     }
 
-    // 必须在 JLI 之前：soname 注册后 libnio -> libnet 这类 DT_NEEDED 才有得可解析。
-    preload_jre_libraries(&plan.java_home);
-    preload_renderer_library(libname);
-
     // 进程内 JVM 不走 spawn，必须自己切到实例工作目录，否则相对路径（logs/latest.log 等）落到 /。
     let previous_dir = match &plan.cwd {
         Some(cwd) => {
@@ -176,7 +172,12 @@ fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
         None => None,
     };
 
+    // 重定向提前到预加载之前，让 GL4ES 构造输出与预加载失败也进入日志。
     let redirect = Redirect::install(sink)?;
+    // 必须在 JLI 之前：soname 注册后 libnio -> libnet 这类 DT_NEEDED 才有得可解析。
+    preload_jre_libraries(&plan.java_home);
+    preload_renderer_library(libname);
+
     let result = launch_jli(&jli_path, &argv);
     redirect.restore();
     if let Some(previous) = previous_dir {
@@ -433,7 +434,7 @@ fn update_linker_library_path(path: &str) {
 /// classloader namespace；先把库装进来，`DT_NEEDED`（libnio.so 依赖 libnet.so）
 /// 才会命中已加载的 soname，而不是去 namespace 里搜。与 PojavLauncher 一致。
 fn preload_jre_libraries(java_home: &Path) {
-    let mut libraries: Vec<PathBuf> = Vec::new();
+    let mut pending: Vec<PathBuf> = Vec::new();
     for dir in [java_home.join("lib"), java_home.join("lib").join("server")] {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
@@ -441,22 +442,54 @@ fn preload_jre_libraries(java_home: &Path) {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().is_some_and(|extension| extension == "so") {
-                libraries.push(path);
+                pending.push(path);
             }
         }
     }
-    // 两轮：库之间互相依赖时第一轮可能失败，第二轮补齐；单个失败忽略，
-    // 真正缺库仍会在 JVM 使用时报错。
-    for _ in 0..2 {
-        for library in &libraries {
+    // 按目录项顺序两轮可能不够：libnet -> libjava -> libjvm -> libc++ 这类
+    // 反向顺序需要多轮才能让每个 DT_NEEDED 命中已加载 soname。持续重试到
+    // 本轮没有任何新增成功为止。
+    let mut pending: Vec<(PathBuf, String)> = pending
+        .into_iter()
+        .map(|path| (path, String::new()))
+        .collect();
+    let max_rounds = pending.len().max(1) + 1;
+    let mut round = 0usize;
+    while !pending.is_empty() {
+        round += 1;
+        let mut failed: Vec<(PathBuf, String)> = Vec::new();
+        let mut loaded_any = false;
+        for (library, _) in pending {
             let Ok(path) = CString::new(library.to_string_lossy().as_bytes()) else {
                 continue;
             };
             // SAFETY: 只加载本机 JRE 目录内的 .so，句柄保持存活不卸载。
-            unsafe {
-                libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL);
+            let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
+            if handle.is_null() {
+                // SAFETY: dlerror 返回线程内静态字符串或 null。
+                let error = unsafe {
+                    let raw = libc::dlerror();
+                    if raw.is_null() {
+                        "unknown dl error".to_string()
+                    } else {
+                        std::ffi::CStr::from_ptr(raw).to_string_lossy().into_owned()
+                    }
+                };
+                failed.push((library, error));
+            } else {
+                loaded_any = true;
             }
         }
+        if failed.is_empty() || !loaded_any || round >= max_rounds {
+            for (library, error) in &failed {
+                log::warn!(
+                    "[platform] preload JRE library failed: {}: {error}",
+                    library.display()
+                );
+            }
+            break;
+        }
+        pending = failed;
     }
 }
 
