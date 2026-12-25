@@ -199,6 +199,11 @@ fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
     }
 
     // 进程内 JVM 不走 spawn，必须自己切到实例工作目录，否则相对路径（logs/latest.log 等）落到 /。
+    let target_cwd = plan
+        .cwd
+        .as_ref()
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "<unchanged>".to_string());
     let previous_dir = match &plan.cwd {
         Some(cwd) => {
             let previous = std::env::current_dir().ok();
@@ -209,16 +214,7 @@ fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
         None => None,
     };
 
-    emit_log(
-        sink,
-        format!(
-            "cwd={}",
-            previous_dir
-                .as_ref()
-                .map(|path| path.display().to_string())
-                .unwrap_or_else(|| "<unchanged>".to_string())
-        ),
-    );
+    emit_log(sink, format!("cwd={target_cwd}"));
     // 重定向提前到预加载之前，让 GL4ES 构造输出与预加载失败也进入日志。
     let redirect = Redirect::install(sink)?;
     // 必须在 JLI 之前：soname 注册后 libnio -> libnet 这类 DT_NEEDED 才有得可解析。

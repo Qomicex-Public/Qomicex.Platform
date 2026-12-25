@@ -181,15 +181,19 @@ fn settle(state: &WaitState, code: i32) {
 }
 
 /// 登记等待状态；若终态在登记前已到达，立即结算。
+/// `handles` 与 `early_logs` 始终按同一顺序一起加锁，避免回调在登记间隙写回已清空的缓冲。
 fn register(handle: i64, state: Arc<WaitState>) {
-    if let Ok(mut map) = handles().lock() {
+    let buffered = {
+        let mut map = handles()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         map.insert(handle, state.clone());
-    }
-    let buffered = early_logs()
-        .lock()
-        .ok()
-        .and_then(|mut map| map.remove(&handle))
-        .unwrap_or_default();
+        early_logs()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .remove(&handle)
+            .unwrap_or_default()
+    };
     for line in buffered {
         send_to_sink(&state, line);
     }
@@ -329,23 +333,29 @@ pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeOnJvmLog(
         } else {
             LogStream::Stderr
         };
-        let state = handles()
-            .lock()
-            .ok()
-            .and_then(|map| map.get(&handle).cloned());
-        match state {
-            Some(state) => {
-                for text in lines {
-                    send_to_sink(&state, LogLine { stream, text });
+        let state = {
+            let map = handles()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(state) = map.get(&handle).cloned() {
+                Some(state)
+            } else {
+                let mut early = early_logs()
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
+                let entry = early.entry(handle).or_default();
+                for text in &lines {
+                    entry.push(LogLine {
+                        stream,
+                        text: text.clone(),
+                    });
                 }
+                None
             }
-            None => {
-                if let Ok(mut map) = early_logs().lock() {
-                    let entry = map.entry(handle).or_default();
-                    for text in lines {
-                        entry.push(LogLine { stream, text });
-                    }
-                }
+        };
+        if let Some(state) = state {
+            for text in lines {
+                send_to_sink(&state, LogLine { stream, text });
             }
         }
     }))
