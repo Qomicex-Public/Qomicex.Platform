@@ -173,7 +173,10 @@ fn settle(state: &WaitState, code: i32) {
         code,
         success: code == 0,
     };
-    *state.exit.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(exit);
+    *state
+        .exit
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner()) = Some(exit);
     state.ready.notify_all();
 }
 
@@ -181,6 +184,14 @@ fn settle(state: &WaitState, code: i32) {
 fn register(handle: i64, state: Arc<WaitState>) {
     if let Ok(mut map) = handles().lock() {
         map.insert(handle, state.clone());
+    }
+    let buffered = early_logs()
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&handle))
+        .unwrap_or_default();
+    for line in buffered {
+        send_to_sink(&state, line);
     }
     let early = early_exits()
         .lock()
@@ -191,6 +202,20 @@ fn register(handle: i64, state: Arc<WaitState>) {
             map.remove(&handle);
         }
         settle(&state, code);
+    }
+}
+
+/// Kotlin 回传的日志可能早于 `launch()` 注册 handle（bind 失败/服务秒断），先缓冲。
+static EARLY_LOGS: OnceLock<Mutex<HashMap<i64, Vec<LogLine>>>> = OnceLock::new();
+
+fn early_logs() -> &'static Mutex<HashMap<i64, Vec<LogLine>>> {
+    EARLY_LOGS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn send_to_sink(state: &WaitState, line: LogLine) {
+    let sink = state.sink.lock().ok().and_then(|sink| sink.clone());
+    if let Some(sink) = sink {
+        sink(line);
     }
 }
 
@@ -304,14 +329,23 @@ pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeOnJvmLog(
         } else {
             LogStream::Stderr
         };
-        let sink = handles()
+        let state = handles()
             .lock()
             .ok()
-            .and_then(|map| map.get(&handle).cloned())
-            .and_then(|state| state.sink.lock().ok().and_then(|sink| sink.clone()));
-        if let Some(sink) = sink {
-            for text in lines {
-                sink(LogLine { stream, text });
+            .and_then(|map| map.get(&handle).cloned());
+        match state {
+            Some(state) => {
+                for text in lines {
+                    send_to_sink(&state, LogLine { stream, text });
+                }
+            }
+            None => {
+                if let Ok(mut map) = early_logs().lock() {
+                    let entry = map.entry(handle).or_default();
+                    for text in lines {
+                        entry.push(LogLine { stream, text });
+                    }
+                }
             }
         }
     }))
@@ -520,20 +554,6 @@ pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeRunJvm(
     _class: JClass,
     plan: JString,
 ) -> jint {
-    let payload = match env.get_string(&plan) {
-        Ok(value) => String::from(value),
-        Err(error) => {
-            log::error!("[platform] nativeRunJvm plan decode: {error}");
-            return -1;
-        }
-    };
-    let plan: JvmLaunchPlan = match serde_json::from_str(&payload) {
-        Ok(plan) => plan,
-        Err(error) => {
-            log::error!("[platform] nativeRunJvm plan json: {error}");
-            return -1;
-        }
-    };
     let sink: LogSink = Arc::new(|line: LogLine| {
         let stream = if matches!(line.stream, LogStream::Stdout) {
             0
@@ -555,7 +575,70 @@ pub extern "system" fn Java_com_qomicex_platform_PlatformBridge_nativeRunJvm(
             Ok(())
         });
     });
-    crate::android::jvm_launch::run_blocking(plan, sink)
+    let run_sink = sink.clone();
+    let panic_sink = sink.clone();
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> jint {
+        let payload = match env.get_string(&plan) {
+            Ok(value) => String::from(value),
+            Err(error) => {
+                let text = format!("[platform] nativeRunJvm plan decode: {error}");
+                log::error!("{text}");
+                run_sink(LogLine {
+                    stream: LogStream::Stderr,
+                    text,
+                });
+                return -1;
+            }
+        };
+        let plan: JvmLaunchPlan = match serde_json::from_str(&payload) {
+            Ok(plan) => plan,
+            Err(error) => {
+                let text = format!("[platform] nativeRunJvm plan json: {error}");
+                log::error!("{text}");
+                run_sink(LogLine {
+                    stream: LogStream::Stderr,
+                    text,
+                });
+                return -1;
+            }
+        };
+        let target = match &plan.target {
+            crate::LaunchTarget::MainClass { main_class, .. } => main_class.clone(),
+            crate::LaunchTarget::Jar { path, .. } => path.display().to_string(),
+        };
+        run_sink(LogLine {
+            stream: LogStream::Stderr,
+            text: format!(
+                "[platform] nativeRunJvm java_home={} target={} jvm_args={} cwd={}",
+                plan.java_home.display(),
+                target,
+                plan.jvm_args.len(),
+                plan.cwd
+                    .as_ref()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "<unset>".to_string())
+            ),
+        });
+        crate::android::jvm_launch::run_blocking(plan, run_sink)
+    }));
+    match outcome {
+        Ok(code) => code,
+        Err(payload) => {
+            let message = if let Some(text) = payload.downcast_ref::<&str>() {
+                (*text).to_string()
+            } else if let Some(text) = payload.downcast_ref::<String>() {
+                text.clone()
+            } else {
+                "unknown panic".to_string()
+            };
+            log::error!("[platform] nativeRunJvm panicked: {message}");
+            panic_sink(LogLine {
+                stream: LogStream::Stderr,
+                text: format!("[platform] nativeRunJvm panicked: {message}"),
+            });
+            -1
+        }
+    }
 }
 
 #[cfg(test)]
@@ -581,5 +664,36 @@ mod tests {
         assert_eq!(exit.code, 7);
         assert!(!exit.success);
         assert!(!handles().lock().unwrap().contains_key(&handle));
+    }
+
+    #[test]
+    fn early_logs_are_flushed_on_register() {
+        let handle = i64::MIN + 8;
+        early_logs()
+            .lock()
+            .unwrap()
+            .entry(handle)
+            .or_default()
+            .push(LogLine {
+                stream: LogStream::Stderr,
+                text: "[android-client] early".to_string(),
+            });
+        let received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let sink_received = received.clone();
+        let state = Arc::new(WaitState {
+            exit: Mutex::new(None),
+            ready: Condvar::new(),
+            sink: Mutex::new(Some(Arc::new(move |line: LogLine| {
+                sink_received.lock().unwrap().push(line.text);
+            }))),
+        });
+        register(handle, state.clone());
+        assert_eq!(
+            received.lock().unwrap().as_slice(),
+            ["[android-client] early"]
+        );
+        if let Ok(mut map) = handles().lock() {
+            map.remove(&handle);
+        }
     }
 }

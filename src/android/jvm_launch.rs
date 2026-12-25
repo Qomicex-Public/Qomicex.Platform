@@ -120,25 +120,64 @@ impl crate::JvmHandle for AndroidJvmHandle {
     }
 }
 
+fn emit_log(sink: &LogSink, text: impl Into<String>) {
+    let text = format!("[platform] {}", text.into());
+    log::debug!("{text}");
+    sink(LogLine {
+        stream: LogStream::Stderr,
+        text,
+    });
+}
+
+fn panic_text(payload: &(dyn std::any::Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
 /// `:game` 进程内的阻塞入口：JLI 正常退出时返回退出码；进程被 exit 终止则不会返回。
 pub(crate) fn run_blocking(plan: JvmLaunchPlan, sink: LogSink) -> i32 {
-    run(plan, &sink).unwrap_or_else(|error| {
-        sink(LogLine {
-            stream: LogStream::Stderr,
-            text: format!("[platform] JVM launch failed: {error}"),
-        });
-        -1
-    })
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(plan, &sink))) {
+        Ok(Ok(code)) => code,
+        Ok(Err(error)) => {
+            sink(LogLine {
+                stream: LogStream::Stderr,
+                text: format!("[platform] JVM launch failed: {error}"),
+            });
+            -1
+        }
+        Err(payload) => {
+            sink(LogLine {
+                stream: LogStream::Stderr,
+                text: format!("[platform] JVM launch panicked: {}", panic_text(&*payload)),
+            });
+            -1
+        }
+    }
 }
 
 fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
     let argv = build_argv(&plan);
     let renderer = jvm_arg_value(&plan.jvm_args, "qomicex.renderer");
     let libname = jvm_arg_value(&plan.jvm_args, "org.lwjgl.opengl.libname");
+    emit_log(
+        sink,
+        format!(
+            "start java_home={} renderer={} libname={} jvm_args={}",
+            plan.java_home.display(),
+            renderer.unwrap_or("<unset>"),
+            libname.unwrap_or("<unset>"),
+            plan.jvm_args.len()
+        ),
+    );
     let mut env = plan.env.clone();
     if let Some(renderer) = renderer {
         if !apply_renderer_env(&mut env, renderer) {
-            log::warn!("[platform] unknown android renderer: {renderer}");
+            emit_log(sink, format!("unknown android renderer: {renderer}"));
         }
     }
     // Android 链接器不会在 libjli 所在目录里找传递依赖（如 libnio -> libnet），
@@ -146,9 +185,7 @@ fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
     let existing_ld = std::env::var("LD_LIBRARY_PATH").ok();
     let lib_path = library_search_path(&plan.java_home, libname, existing_ld.as_deref());
     env.push(("LD_LIBRARY_PATH".into(), lib_path.clone()));
-    log::info!("[platform] renderer={}", renderer.unwrap_or("<unset>"));
-    log::info!("[platform] opengl libname={}", libname.unwrap_or("<unset>"));
-    log::info!("[platform] LD_LIBRARY_PATH={lib_path}");
+    emit_log(sink, format!("LD_LIBRARY_PATH={lib_path}"));
     let env_restore = apply_env(&env)?;
     // bionic 的 linker 在进程启动后不再读 LD_LIBRARY_PATH，setenv 只能满足 JLI 自己的
     // 前缀检查；JVM 的 classloader namespace 需要显式刷新，否则 libnio.so 依赖的
@@ -172,12 +209,22 @@ fn run(plan: JvmLaunchPlan, sink: &LogSink) -> Result<i32, String> {
         None => None,
     };
 
+    emit_log(
+        sink,
+        format!(
+            "cwd={}",
+            previous_dir
+                .as_ref()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| "<unchanged>".to_string())
+        ),
+    );
     // 重定向提前到预加载之前，让 GL4ES 构造输出与预加载失败也进入日志。
     let redirect = Redirect::install(sink)?;
     // 必须在 JLI 之前：soname 注册后 libnio -> libnet 这类 DT_NEEDED 才有得可解析。
-    preload_jre_libraries(&plan.java_home);
-    preload_renderer_library(libname);
-
+    preload_jre_libraries(sink, &plan.java_home);
+    preload_renderer_library(sink, libname);
+    emit_log(sink, format!("launching JLI {}", jli_path.display()));
     let result = launch_jli(&jli_path, &argv);
     redirect.restore();
     if let Some(previous) = previous_dir {
@@ -283,10 +330,11 @@ fn apply_renderer_env(env: &mut Vec<(String, String)>, renderer: &str) -> bool {
 /// 在游戏 JVM 创建 EGL 上下文之前先载入渲染器库：GL4ES 的构造函数会自建
 /// pbuffer 上下文做硬件检测（拿 GL_MAX_TEXTURE_SIZE），并清空当前线程的 EGL
 /// 上下文。若等 LWJGL 在游戏上下文 current 后加载，会把游戏上下文一起清掉。
-fn preload_renderer_library(libname: Option<&str>) {
+fn preload_renderer_library(sink: &LogSink, libname: Option<&str>) {
     let Some(libname) = libname else { return };
     let path = Path::new(libname);
     if !path.is_absolute() || !path.is_file() {
+        emit_log(sink, format!("renderer library missing: {libname}"));
         return;
     }
     let Ok(c_path) = CString::new(libname) else {
@@ -295,12 +343,12 @@ fn preload_renderer_library(libname: Option<&str>) {
     // SAFETY: 只 dlopen 已下载的渲染器 .so，不卸载。
     let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if handle.is_null() {
-        log::warn!(
-            "[platform] preload renderer failed: {libname}: {}",
-            last_dl_error()
+        emit_log(
+            sink,
+            format!("preload renderer failed: {libname}: {}", last_dl_error()),
         );
     } else {
-        log::info!("[platform] preloaded renderer library {libname}");
+        emit_log(sink, format!("preloaded renderer library {libname}"));
     }
 }
 
@@ -433,7 +481,7 @@ fn update_linker_library_path(path: &str) {
 /// `android_update_LD_LIBRARY_PATH` 只影响默认 namespace，管不到 ART 的
 /// classloader namespace；先把库装进来，`DT_NEEDED`（libnio.so 依赖 libnet.so）
 /// 才会命中已加载的 soname，而不是去 namespace 里搜。与 PojavLauncher 一致。
-fn preload_jre_libraries(java_home: &Path) {
+fn preload_jre_libraries(sink: &LogSink, java_home: &Path) {
     let mut pending: Vec<PathBuf> = Vec::new();
     for dir in [java_home.join("lib"), java_home.join("lib").join("server")] {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -446,6 +494,14 @@ fn preload_jre_libraries(java_home: &Path) {
             }
         }
     }
+    emit_log(
+        sink,
+        format!(
+            "preloading {} JRE libraries from {}",
+            pending.len(),
+            java_home.display()
+        ),
+    );
     // 按目录项顺序两轮可能不够：libnet -> libjava -> libjvm -> libc++ 这类
     // 反向顺序需要多轮才能让每个 DT_NEEDED 命中已加载 soname。持续重试到
     // 本轮没有任何新增成功为止。
@@ -482,11 +538,18 @@ fn preload_jre_libraries(java_home: &Path) {
         }
         if failed.is_empty() || !loaded_any || round >= max_rounds {
             for (library, error) in &failed {
-                log::warn!(
-                    "[platform] preload JRE library failed: {}: {error}",
-                    library.display()
+                emit_log(
+                    sink,
+                    format!("preload JRE library failed: {}: {error}", library.display()),
                 );
             }
+            emit_log(
+                sink,
+                format!(
+                    "JRE preload done in {round} rounds, {} unresolved",
+                    failed.len()
+                ),
+            );
             break;
         }
         pending = failed;
